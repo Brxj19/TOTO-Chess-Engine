@@ -11,11 +11,12 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Subset, random_split
+from torch.utils.data import DataLoader, Subset
 
 from .dataset import NnueBatch, TceNnueFeatureDataset, collate_feature_batch
 from .features import FEATURE_COUNT
 from .model import TceNnueModel
+from .split import grouped_split
 
 
 @dataclass(frozen=True)
@@ -71,25 +72,9 @@ def make_splits(
     val_split: float,
     seed: int,
 ) -> tuple[Subset, Subset]:
-    if not 0.0 <= val_split < 1.0:
-        raise ValueError("val_split must be in [0.0, 1.0)")
-    if len(dataset) < 1:
-        raise ValueError("dataset is empty")
-
-    val_size = int(len(dataset) * val_split)
-    if val_split > 0 and val_size == 0 and len(dataset) > 1:
-        val_size = 1
-    train_size = len(dataset) - val_size
-    if train_size < 1:
-        raise ValueError("training split is empty")
-
-    generator = torch.Generator().manual_seed(seed)
-    train_dataset, val_dataset = random_split(
-        dataset,
-        [train_size, val_size],
-        generator=generator,
-    )
-    return train_dataset, val_dataset
+    # copies of one position must not end up on both sides
+    train_rows, val_rows = grouped_split(dataset.fens, len(dataset), val_split, seed)
+    return Subset(dataset, train_rows), Subset(dataset, val_rows)
 
 
 def make_loader(

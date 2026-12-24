@@ -20,10 +20,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #ifdef WIN64
     #include <windows.h>
 #else
     # include <sys/time.h>
+    # include <sys/select.h>
+    # include <time.h>
 #endif
 
 // include NNUE wrapper header
@@ -104,22 +107,6 @@ char ascii_pieces[12] = "PNBRQKpnbrqk";
 
 // unicode pieces
 char *unicode_pieces[12] = {"♙", "♘", "♗", "♖", "♕", "♔", "♟︎", "♞", "♝", "♜", "♛", "♚"};
-
-// convert ASCII character pieces to encoded constants
-int char_pieces[] = {
-    ['P'] = P,
-    ['N'] = N,
-    ['B'] = B,
-    ['R'] = R,
-    ['Q'] = Q,
-    ['K'] = K,
-    ['p'] = p,
-    ['n'] = n,
-    ['b'] = b,
-    ['r'] = r,
-    ['q'] = q,
-    ['k'] = k
-};
 
 // promoted pieces
 char promoted_pieces[] = {
@@ -256,7 +243,9 @@ int castle;
 U64 hash_key;
 
 // positions repetition table
-U64 repetition_table[1000];  // 1000 is a number of plies (500 moves) in the entire game
+// (only positions since the last irreversible move are kept, plus the current search line)
+#define repetition_table_size 1024
+U64 repetition_table[repetition_table_size];
 
 // repetition index
 int repetition_index;
@@ -267,7 +256,11 @@ int ply;
 // fifty move rule counter
 int fifty;
 
-char evalFile[256] = "nn-eba324f53044.nnue"; // default path
+#define default_eval_file "nn-eba324f53044.nnue"
+
+// each backend remembers its own network, so switching backends never mixes them up
+char stockfishEvalFile[4096] = default_eval_file;
+int stockfishNnueLoaded = 0;
 
 enum { eval_backend_stockfish, eval_backend_tce };
 int evalBackend = eval_backend_tce;
@@ -286,23 +279,38 @@ int tceNnueFallbackWarned = 0;
 // exit from engine flag
 int quit = 0;
 
+// "go infinite": keep the best move until the GUI sends "stop"
+int infinite = 0;
+
+// no depth, time or node limit, so only GUI input can end the search
+int open_ended = 0;
+
+// UCI "nodes" limit (0 means no limit)
+unsigned long long node_limit = 0;
+
+// iterative deepening depth currently being searched
+int root_depth = 0;
+
+// nodes searched (or leaf nodes counted by perft)
+U64 nodes;
+
 // UCI "movestogo" command moves counter
 int movestogo = 30;
 
 // UCI "movetime" command time counter
 int movetime = -1;
 
-// UCI "time" command holder (ms)
+// time to spend on the current move (ms)
 int ttime = -1;
 
 // UCI "inc" command's time increment holder
 int inc = 0;
 
 // UCI "starttime" command time holder
-int starttime = 0;
+long long starttime = 0;
 
 // UCI "stoptime" command time holder
-int stoptime = 0;
+long long stoptime = 0;
 
 // variable to flag time control availability
 int timeset = 0;
@@ -320,19 +328,17 @@ int fixedDepth = 64;
  ==================================
 \**********************************/
 
-// get time in milliseconds
-int get_time_ms()
+// get time in milliseconds (monotonic, so clock changes can't affect a search)
+long long get_time_ms()
 {
     #ifdef WIN64
-        return GetTickCount();
+        return (long long)GetTickCount64();
     #else
-        struct timeval time_value;
-        gettimeofday(&time_value, NULL);
-        return time_value.tv_sec * 1000 + time_value.tv_usec / 1000;
+        struct timespec time_value;
+        clock_gettime(CLOCK_MONOTONIC, &time_value);
+        return (long long)time_value.tv_sec * 1000 + time_value.tv_nsec / 1000000;
     #endif
 }
-
-
 
 /*
 
@@ -388,65 +394,149 @@ int input_waiting()
     #endif
 }
 
-// read GUI/user input
-void read_input()
-{
-    // bytes to read holder
-    int bytes;
-    
-    // GUI/user input
-    char input[256] = "", *endc;
+/*
+  All input goes through one buffer, so commands that arrive during
+  a search are kept for later instead of being lost.
+*/
 
-    // "listen" to STDIN
-    if (input_waiting())
+// bytes received but not processed yet
+static char *input_buffer = NULL;
+static size_t input_length = 0;
+static size_t input_capacity = 0;
+
+// STDIN has been closed
+static int input_closed = 0;
+
+// append available bytes to the input buffer (blocks if there are none)
+static void fill_input_buffer()
+{
+    // grow buffer if needed
+    if (input_capacity - input_length < 4096)
     {
-        // tell engine to stop calculating
-        stopped = 1;
+        size_t capacity = input_capacity ? input_capacity * 2 : 16384;
+        char *buffer = (char *)realloc(input_buffer, capacity);
         
-        // loop to read bytes from STDIN
-        do
+        // out of memory
+        if (buffer == NULL)
         {
-            // read bytes from STDIN
-            bytes=read(fileno(stdin), input, 256);
+            input_closed = 1;
+            return;
         }
         
-        // until bytes available
-        while (bytes < 0);
-        
-        // searches for the first occurrence of '\n'
-        endc = strchr(input,'\n');
-        
-        // if found new line set value at pointer to 0
-        if (endc) *endc=0;
-        
-        // if input is available
-        if (strlen(input) > 0)
-        {
-            // match UCI "quit" command
-            if (!strncmp(input, "quit", 4))
-                // tell engine to terminate exacution    
-                quit = 1;
-
-            // // match UCI "stop" command
-            else if (!strncmp(input, "stop", 4))
-                // tell engine to terminate exacution
-                quit = 1;
-        }   
+        input_buffer = buffer;
+        input_capacity = capacity;
     }
+    
+    // read bytes from STDIN
+    int bytes = read(fileno(stdin), input_buffer + input_length, 4096);
+    
+    if (bytes > 0)
+        input_length += bytes;
+    
+    // end of input or an error other than an interrupted read
+    else if (bytes == 0 || errno != EINTR)
+        input_closed = 1;
+}
+
+// take the next complete line out of the buffer (NULL if there is none yet)
+static char *next_input_line(int peek)
+{
+    static char *line = NULL;
+    
+    if (input_length == 0)
+        return NULL;
+    
+    char *end = (char *)memchr(input_buffer, '\n', input_length);
+    
+    // the last line may lack a new line character
+    if (end == NULL && !input_closed)
+        return NULL;
+    
+    size_t length = end ? (size_t)(end - input_buffer) : input_length;
+    char *copy = (char *)realloc(line, length + 1);
+    
+    if (copy == NULL)
+        return NULL;
+    
+    line = copy;
+    memcpy(line, input_buffer, length);
+    line[length] = '\0';
+    
+    // strip Windows line ending
+    if (length && line[length - 1] == '\r')
+        line[length - 1] = '\0';
+    
+    // drop the line from the buffer
+    if (!peek)
+    {
+        size_t used = end ? length + 1 : length;
+        input_length -= used;
+        memmove(input_buffer, input_buffer + used, input_length);
+    }
+    
+    return line;
+}
+
+// read GUI/user input during search
+void read_input()
+{
+    char *line;
+    
+    // "listen" to STDIN
+    while (!input_closed && input_waiting())
+        fill_input_buffer();
+    
+    while (!stopped && (line = next_input_line(1)) != NULL)
+    {
+        // GUI checks if the engine is alive, the search goes on
+        if (strncmp(line, "isready", 7) == 0)
+        {
+            printf("readyok\n");
+            fflush(stdout);
+        }
+        
+        // tell engine to stop calculating
+        else if (strncmp(line, "stop", 4) == 0)
+            stopped = 1;
+        
+        // tell engine to stop calculating and to terminate execution
+        else if (strncmp(line, "quit", 4) == 0)
+        {
+            quit = 1;
+            stopped = 1;
+        }
+        
+        // any other command waits until the search is over
+        else if (line[0] != '\0')
+        {
+            // which would never happen without a limit
+            if (open_ended) stopped = 1;
+            return;
+        }
+        
+        // command has been processed
+        next_input_line(0);
+    }
+    
+    // nobody is left to stop the search
+    if (input_closed && open_ended) stopped = 1;
 }
 
 // a bridge function to interact between search and GUI input
 static void communicate() {
-	// if time is up break here
-    if(timeset == 1 && get_time_ms() > stoptime) {
+	// if time is up break here (depth 1 always completes, so there is a move to play)
+    if(timeset == 1 && root_depth > 1 && get_time_ms() >= stoptime) {
 		// tell engine to stop calculating
 		stopped = 1;
 	}
 	
+    // same for the node limit
+    if (node_limit && root_depth > 1 && nodes >= node_limit)
+        stopped = 1;
+	
     // read GUI input
 	read_input();
 }
-
 
 /**********************************\
  ==================================
@@ -513,40 +603,16 @@ U64 generate_magic_number()
 #define get_bit(bitboard, square) ((bitboard) & (1ULL << (square)))
 #define pop_bit(bitboard, square) ((bitboard) &= ~(1ULL << (square)))
 
-// count bits within a bitboard (Brian Kernighan's way)
+// count bits within a bitboard
 static inline int count_bits(U64 bitboard)
 {
-    // bit counter
-    int count = 0;
-    
-    // consecutively reset least significant 1st bit
-    while (bitboard)
-    {
-        // increment count
-        count++;
-        
-        // reset least significant 1st bit
-        bitboard &= bitboard - 1;
-    }
-    
-    // return bit count
-    return count;
+    return __builtin_popcountll(bitboard);
 }
 
-// get least significant 1st bit index
+// get least significant 1st bit index (-1 on empty bitboard)
 static inline int get_ls1b_index(U64 bitboard)
 {
-    // make sure bitboard is not 0
-    if (bitboard)
-    {
-        // count trailing bits before LS1B
-        return count_bits((bitboard & -bitboard) - 1);
-    }
-    
-    //otherwise
-    else
-        // return illegal index
-        return -1;
+    return bitboard ? __builtin_ctzll(bitboard) : -1;
 }
 
 
@@ -751,157 +817,6 @@ void print_board()
     // fifty move rule counter
     printf("     Fifty move: %d\n\n", fifty);
 }
-
-// reset board variables
-void reset_board()
-{
-    // reset board position (bitboards)
-    memset(bitboards, 0ULL, sizeof(bitboards));
-    
-    // reset occupancies (bitboards)
-    memset(occupancies, 0ULL, sizeof(occupancies));
-    
-    // reset game state variables
-    side = 0;
-    enpassant = no_sq;
-    castle = 0;
-    
-    // reset repetition index
-    repetition_index = 0;
-    
-    // reset fifty move rule counter
-    fifty = 0;
-    
-    // reset repetition table
-    memset(repetition_table, 0ULL, sizeof(repetition_table));
-}
-
-// parse FEN string
-void parse_fen(char *fen)
-{
-    // prepare for new game
-    reset_board();
-      
-    // loop over board ranks
-    for (int rank = 0; rank < 8; rank++)
-    {
-        // loop over board files
-        for (int file = 0; file < 8; file++)
-        {
-            // init current square
-            int square = rank * 8 + file;
-            
-            // match ascii pieces within FEN string
-            if ((*fen >= 'a' && *fen <= 'z') || (*fen >= 'A' && *fen <= 'Z'))
-            {
-                // init piece type
-                int piece = char_pieces[*fen];
-                
-                // set piece on corresponding bitboard
-                set_bit(bitboards[piece], square);
-                
-                // increment pointer to FEN string
-                fen++;
-            }
-            
-            // match empty square numbers within FEN string
-            if (*fen >= '0' && *fen <= '9')
-            {
-                // init offset (convert char 0 to int 0)
-                int offset = *fen - '0';
-                
-                // define piece variable
-                int piece = -1;
-                
-                // loop over all piece bitboards
-                for (int bb_piece = P; bb_piece <= k; bb_piece++)
-                {
-                    // if there is a piece on current square
-                    if (get_bit(bitboards[bb_piece], square))
-                        // get piece code
-                        piece = bb_piece;
-                }
-                
-                // on empty current square
-                if (piece == -1)
-                    // decrement file
-                    file--;
-                
-                // adjust file counter
-                file += offset;
-                
-                // increment pointer to FEN string
-                fen++;
-            }
-            
-            // match rank separator
-            if (*fen == '/')
-                // increment pointer to FEN string
-                fen++;
-        }
-    }
-    
-    // got to parsing side to move (increment pointer to FEN string)
-    fen++;
-    
-    // parse side to move
-    (*fen == 'w') ? (side = white) : (side = black);
-    
-    // go to parsing castling rights
-    fen += 2;
-    
-    // parse castling rights
-    while (*fen != ' ')
-    {
-        switch (*fen)
-        {
-            case 'K': castle |= wk; break;
-            case 'Q': castle |= wq; break;
-            case 'k': castle |= bk; break;
-            case 'q': castle |= bq; break;
-            case '-': break;
-        }
-
-        // increment pointer to FEN string
-        fen++;
-    }
-    
-    // got to parsing enpassant square (increment pointer to FEN string)
-    fen++;
-    
-    // parse enpassant square
-    if (*fen != '-')
-    {
-        // parse enpassant file & rank
-        int file = fen[0] - 'a';
-        int rank = 8 - (fen[1] - '0');
-        
-        // init enpassant square
-        enpassant = rank * 8 + file;
-    }
-    
-    // no enpassant square
-    else
-        enpassant = no_sq;
-    
-    // loop over white pieces bitboards
-    for (int piece = P; piece <= K; piece++)
-        // populate white occupancy bitboard
-        occupancies[white] |= bitboards[piece];
-    
-    // loop over black pieces bitboards
-    for (int piece = p; piece <= k; piece++)
-        // populate white occupancy bitboard
-        occupancies[black] |= bitboards[piece];
-    
-    // init all occupancies
-    occupancies[both] |= occupancies[white];
-    occupancies[both] |= occupancies[black];
-    
-    // init hash key
-    hash_key = generate_hash_key();
-}
-
 
 /**********************************\
  ==================================
@@ -1618,6 +1533,184 @@ static inline int is_square_attacked(int square, int side)
     return 0;
 }
 
+// preserve board state
+#define copy_board()                                                      \
+    U64 bitboards_copy[12], occupancies_copy[3];                          \
+    int side_copy, enpassant_copy, castle_copy, fifty_copy;               \
+    memcpy(bitboards_copy, bitboards, 96);                                \
+    memcpy(occupancies_copy, occupancies, 24);                            \
+    side_copy = side, enpassant_copy = enpassant, castle_copy = castle;   \
+    fifty_copy = fifty;                                                   \
+    U64 hash_key_copy = hash_key;                                         \
+
+// restore board state
+#define take_back()                                                       \
+    memcpy(bitboards, bitboards_copy, 96);                                \
+    memcpy(occupancies, occupancies_copy, 24);                            \
+    side = side_copy, enpassant = enpassant_copy, castle = castle_copy;   \
+    fifty = fifty_copy;                                                   \
+    hash_key = hash_key_copy;                                             \
+
+// can the side to move capture on the enpassant square with a pawn?
+// (the square only makes a position different when it can be used)
+static inline int is_enpassant_usable(int square, int side)
+{
+    return (pawn_attacks[side ^ 1][square] & bitboards[(side == white) ? P : p]) != 0;
+}
+
+/*
+    Parse FEN string.
+    
+    The whole string is checked before the board is touched: illegal positions
+    (missing kings, too many pieces, side to move can capture the king...) would
+    break the search. Returns 1 on success, 0 if the position was rejected.
+    
+    Castling, enpassant and move counters fields may be missing.
+*/
+int parse_fen(char *fen)
+{
+    static const char piece_letters[] = "PNBRQKpnbrqk";
+    U64 new_bitboards[12] = { 0 };
+    int new_side, new_castle = 0, new_enpassant = no_sq, new_fifty = 0;
+    int rank = 0, file = 0;
+    
+    while (*fen == ' ') fen++;
+    
+    // parse pieces
+    for (; *fen && *fen != ' '; fen++)
+    {
+        const char *letter;
+        
+        if (*fen == '/')
+        {
+            // every rank has to be complete
+            if (file != 8 || ++rank > 7) return 0;
+            file = 0;
+        }
+        
+        else if (*fen >= '1' && *fen <= '8')
+        {
+            file += *fen - '0';
+            if (file > 8) return 0;
+        }
+        
+        else if ((letter = strchr(piece_letters, *fen)) != NULL)
+        {
+            if (file > 7) return 0;
+            set_bit(new_bitboards[letter - piece_letters], rank * 8 + file);
+            file++;
+        }
+        
+        else return 0;
+    }
+    
+    if (rank != 7 || file != 8) return 0;
+    
+    // both sides need exactly one king and can't have more than 16 pieces
+    int white_pieces = 0, black_pieces = 0;
+    
+    for (int piece = P; piece <= K; piece++)
+    {
+        white_pieces += count_bits(new_bitboards[piece]);
+        black_pieces += count_bits(new_bitboards[piece + p]);
+    }
+    
+    if (count_bits(new_bitboards[K]) != 1 || count_bits(new_bitboards[k]) != 1 ||
+        white_pieces > 16 || black_pieces > 16)
+        return 0;
+    
+    // pawns can't stand on the first and the last ranks
+    if ((new_bitboards[P] | new_bitboards[p]) & 0xff000000000000ffULL) return 0;
+    
+    // parse side to move
+    while (*fen == ' ') fen++;
+    
+    if (*fen == 'w') new_side = white;
+    else if (*fen == 'b') new_side = black;
+    else return 0;
+    
+    fen++;
+    if (*fen && *fen != ' ') return 0;
+    while (*fen == ' ') fen++;
+    
+    // parse castling rights ("moves" starts the move list, not a FEN field)
+    if (*fen && strncmp(fen, "moves", 5) != 0)
+    {
+        for (; *fen && *fen != ' '; fen++)
+        {
+            // ignore rights that king and rook placement contradicts
+            switch (*fen)
+            {
+                case 'K': if (get_bit(new_bitboards[K], e1) && get_bit(new_bitboards[R], h1)) new_castle |= wk; break;
+                case 'Q': if (get_bit(new_bitboards[K], e1) && get_bit(new_bitboards[R], a1)) new_castle |= wq; break;
+                case 'k': if (get_bit(new_bitboards[k], e8) && get_bit(new_bitboards[r], h8)) new_castle |= bk; break;
+                case 'q': if (get_bit(new_bitboards[k], e8) && get_bit(new_bitboards[r], a8)) new_castle |= bq; break;
+                case '-': break;
+                default: return 0;
+            }
+        }
+        while (*fen == ' ') fen++;
+        
+        // parse enpassant square
+        if (*fen && strncmp(fen, "moves", 5) != 0)
+        {
+            if (fen[0] >= 'a' && fen[0] <= 'h' && fen[1] == ((new_side == white) ? '6' : '3'))
+                new_enpassant = (8 - (fen[1] - '0')) * 8 + (fen[0] - 'a');
+            
+            while (*fen && *fen != ' ') fen++;
+            while (*fen == ' ') fen++;
+            
+            // parse fifty move rule counter
+            if (*fen >= '0' && *fen <= '9')
+            {
+                new_fifty = atoi(fen);
+                if (new_fifty < 0 || new_fifty > 100) new_fifty = 100;
+            }
+        }
+    }
+    
+    // keep the current position in case the new one is illegal
+    copy_board();
+    
+    memcpy(bitboards, new_bitboards, sizeof(bitboards));
+    memset(occupancies, 0ULL, sizeof(occupancies));
+    
+    for (int piece = P; piece <= K; piece++)
+    {
+        occupancies[white] |= bitboards[piece];
+        occupancies[black] |= bitboards[piece + p];
+    }
+    
+    occupancies[both] = occupancies[white] | occupancies[black];
+    
+    // side to move can't be able to capture the king
+    if (is_square_attacked(get_ls1b_index(bitboards[(new_side == white) ? k : K]), new_side))
+    {
+        take_back();
+        return 0;
+    }
+    
+    side = new_side;
+    castle = new_castle;
+    fifty = new_fifty;
+    enpassant = no_sq;
+    
+    // enpassant square needs a pawn that has just passed it and a pawn to capture it
+    if (new_enpassant != no_sq && !get_bit(occupancies[both], new_enpassant) &&
+        get_bit(bitboards[(side == white) ? p : P], new_enpassant + ((side == white) ? 8 : -8)) &&
+        is_enpassant_usable(new_enpassant, side))
+        enpassant = new_enpassant;
+    
+    // init hash key
+    hash_key = generate_hash_key();
+    
+    // no previous positions are known
+    repetition_index = 0;
+    memset(repetition_table, 0ULL, sizeof(repetition_table));
+    
+    return 1;
+}
+
 // print attacked squares
 void print_attacked_squares(int side)
 {
@@ -1774,24 +1867,6 @@ void print_move_list(moves *move_list)
     printf("\n\n     Total number of moves: %d\n\n", move_list->count);
 
 }
-
-// preserve board state
-#define copy_board()                                                      \
-    U64 bitboards_copy[12], occupancies_copy[3];                          \
-    int side_copy, enpassant_copy, castle_copy, fifty_copy;               \
-    memcpy(bitboards_copy, bitboards, 96);                                \
-    memcpy(occupancies_copy, occupancies, 24);                            \
-    side_copy = side, enpassant_copy = enpassant, castle_copy = castle;   \
-    fifty_copy = fifty;                                                   \
-    U64 hash_key_copy = hash_key;                                         \
-
-// restore board state
-#define take_back()                                                       \
-    memcpy(bitboards, bitboards_copy, 96);                                \
-    memcpy(occupancies, occupancies_copy, 24);                            \
-    side = side_copy, enpassant = enpassant_copy, castle = castle_copy;   \
-    fifty = fifty_copy;                                                   \
-    hash_key = hash_key_copy;                                             \
 
 // move types
 enum { all_moves, only_captures };
@@ -1965,24 +2040,17 @@ static inline int make_move(int move, int move_flag)
         // handle double pawn push
         if (double_push)
         {
-            // white to move
-            if (side == white)
-            {
-                // set enpassant square
-                enpassant = target_square + 8;
-                
-                // hash enpassant
-                hash_key ^= enpassant_keys[target_square + 8];
-            }
+            // square behind the pawn
+            int passed_square = (side == white) ? target_square + 8 : target_square - 8;
             
-            // black to move
-            else
+            // positions that differ only by an unusable enpassant square are the same
+            if (is_enpassant_usable(passed_square, side ^ 1))
             {
                 // set enpassant square
-                enpassant = target_square - 8;
+                enpassant = passed_square;
                 
                 // hash enpassant
-                hash_key ^= enpassant_keys[target_square - 8];
+                hash_key ^= enpassant_keys[passed_square];
             }
         }
         
@@ -2094,15 +2162,13 @@ static inline int make_move(int move, int move_flag)
     {
         // make sure move is the capture
         if (get_move_capture(move))
-            make_move(move, all_moves);
+            return make_move(move, all_moves);
         
         // otherwise the move is not a capture
         else
             // don't make it
             return 0;
     }
-
-    //return 0;
 }
 
 // generate all moves
@@ -2539,9 +2605,6 @@ static inline void generate_moves(moves *move_list)
  ==================================
 \**********************************/
 
-// leaf nodes (number of positions reached during the test of the move generator at a given depth)
-U64 nodes;
-
 // perft driver
 static inline void perft_driver(int depth)
 {
@@ -2590,7 +2653,10 @@ void perft_test(int depth)
     generate_moves(move_list);
     
     // init start time
-    long start = get_time_ms();
+    long long start = get_time_ms();
+    
+    // reset nodes counter
+    nodes = 0;
     
     // loop over generated moves
     for (int move_count = 0; move_count < move_list->count; move_count++)
@@ -2604,19 +2670,19 @@ void perft_test(int depth)
             continue;
         
         // cummulative nodes
-        long cummulative_nodes = nodes;
+        U64 cummulative_nodes = nodes;
         
         // call perft driver recursively
         perft_driver(depth - 1);
         
         // old nodes
-        long old_nodes = nodes - cummulative_nodes;
+        U64 old_nodes = nodes - cummulative_nodes;
         
         // take back
         take_back();
         
         // print move
-        printf("     move: %s%s%c  nodes: %ld\n", square_to_coordinates[get_move_source(move_list->moves[move_count])],
+        printf("     move: %s%s%c  nodes: %llu\n", square_to_coordinates[get_move_source(move_list->moves[move_count])],
                                                   square_to_coordinates[get_move_target(move_list->moves[move_count])],
                                                   get_move_promoted(move_list->moves[move_count]) ? promoted_pieces[get_move_promoted(move_list->moves[move_count])] : ' ',
                                                   old_nodes);
@@ -2624,8 +2690,8 @@ void perft_test(int depth)
     
     // print results
     printf("\n    Depth: %d\n", depth);
-    printf("    Nodes: %lld\n", nodes);
-    printf("     Time: %ld\n\n", get_time_ms() - start);
+    printf("    Nodes: %llu\n", nodes);
+    printf("     Time: %lld\n\n", get_time_ms() - start);
 }
 
 
@@ -2764,6 +2830,27 @@ static int evaluate_tce_nnue_backend(int *score)
     );
 }
 
+// keep static evaluation far away from the mate scores
+#define eval_limit 30000
+
+// material balance, used only when no network could be loaded
+static int evaluate_material()
+{
+    static const int piece_values[5] = { 100, 320, 330, 500, 900 };
+    int score = 0;
+    
+    for (int piece = P; piece <= Q; piece++)
+        score += piece_values[piece] * (count_bits(bitboards[piece]) - count_bits(bitboards[piece + p]));
+    
+    return (side == white) ? score : -score;
+}
+
+// Stockfish NNUE evaluation (material if the network is missing)
+static inline int evaluate_stockfish_backend(int *pieces, int *squares)
+{
+    return stockfishNnueLoaded ? evaluate_nnue(side, pieces, squares) : evaluate_material();
+}
+
 // position evaluation
 static inline int evaluate()
 {    
@@ -2862,13 +2949,17 @@ static inline int evaluate()
                 fflush(stdout);
                 tceNnueFallbackWarned = 1;
             }
-            nnue_score = evaluate_nnue(side, pieces, squares);
+            nnue_score = evaluate_stockfish_backend(pieces, squares);
         }
     }
     else
     {
-        nnue_score = evaluate_nnue(side, pieces, squares);
+        nnue_score = evaluate_stockfish_backend(pieces, squares);
     }
+
+    // a network must never report a mate
+    if (nnue_score > eval_limit) nnue_score = eval_limit;
+    if (nnue_score < -eval_limit) nnue_score = -eval_limit;
 
     /*
         We need to make sure that fifty rule move counter gives a penalty
@@ -2878,7 +2969,7 @@ static inline int evaluate()
     */
     
     // get NNUE score (final score! No need to adjust by the side!)
-    return (nnue_score * (100 - fifty) / 100);
+    return (fifty < 100) ? nnue_score * (100 - fifty) / 100 : 0;
 }
 
 
@@ -2935,7 +3026,10 @@ static int mvv_lva[12][12] = {
 #define max_ply 64
 
 // killer moves [id][ply]
-int killer_moves[2][max_ply];
+int killer_moves[2][max_ply + 1];
+
+// history score limit (keeps history moves below killer moves)
+#define max_history 7000
 
 // history moves [piece][square]
 int history_moves[12][64];
@@ -2963,10 +3057,10 @@ int history_moves[12][64];
 */
 
 // PV length [ply]
-int pv_length[max_ply];
+int pv_length[max_ply + 1];
 
 // PV table [ply][ply]
-int pv_table[max_ply][max_ply];
+int pv_table[max_ply + 1][max_ply + 1];
 
 // follow PV & score PV move
 int follow_pv, score_pv;
@@ -3017,6 +3111,7 @@ void clear_hash_table()
         hash_entry->depth = 0;
         hash_entry->flag = 0;
         hash_entry->score = 0;
+        hash_entry->best_move = 0;
     }
 }
 
@@ -3032,8 +3127,6 @@ void init_hash_table(int mb)
     // free hash table if not empty
     if (hash_table != NULL)
     {
-        printf("    Clearing hash memory...\n");
-          
         // free hash table dynamic memory
         free(hash_table);
     }
@@ -3044,7 +3137,14 @@ void init_hash_table(int mb)
     // if allocation has failed
     if (hash_table == NULL)
     {
-        printf("    Couldn't allocate memory for hash table, tryinr %dMB...", mb / 2);
+        // there's nothing left to try
+        if (mb < 2)
+        {
+            fprintf(stderr, "Couldn't allocate memory for hash table\n");
+            exit(1);
+        }
+        
+        printf("info string couldn't allocate hash table, trying %dMB\n", mb / 2);
         
         // try to allocate with half size
         init_hash_table(mb / 2);
@@ -3430,6 +3530,46 @@ const int full_depth_moves = 4;
 // depth limit to consider reduction
 const int reduction_limit = 3;
 
+// first legal move of the side to move (0 on checkmate or stalemate)
+static int first_legal_move()
+{
+    moves move_list[1];
+    generate_moves(move_list);
+    
+    for (int count = 0; count < move_list->count; count++)
+    {
+        copy_board();
+        
+        if (make_move(move_list->moves[count], all_moves))
+        {
+            take_back();
+            return move_list->moves[count];
+        }
+    }
+    
+    return 0;
+}
+
+// give a history bonus to a quiet move
+static inline void add_history(int move, int bonus)
+{
+    int *history = &history_moves[get_move_piece(move)][get_move_target(move)];
+    *history += bonus;
+    
+    // halve all the scores, so their order stays the same
+    if (*history > max_history)
+        for (int piece = P; piece <= k; piece++)
+            for (int square = 0; square < 64; square++)
+                history_moves[piece][square] /= 2;
+}
+
+// side to move has something else than pawns and king
+static inline int has_non_pawn_material()
+{
+    return (occupancies[side] & ~((side == white) ? (bitboards[P] | bitboards[K]) :
+                                                    (bitboards[p] | bitboards[k]))) != 0;
+}
+
 // negamax alpha beta search
 static inline int negamax(int alpha, int beta, int depth)
 {
@@ -3446,9 +3586,21 @@ static inline int negamax(int alpha, int beta, int depth)
     int hash_flag = hash_flag_alpha;
     
     // if position repetition occurs
-    if (ply && is_repetition() || fifty >= 100)
+    if (ply && is_repetition())
         // return draw score
         return 0;
+    
+    // fifty move rule draw, unless the last move delivered checkmate
+    // (root position always needs a move)
+    if (ply && fifty >= 100)
+    {
+        int king_square = get_ls1b_index(bitboards[(side == white) ? K : k]);
+        
+        if (is_square_attacked(king_square, side ^ 1) && !first_legal_move())
+            return -mate_value + ply;
+        
+        return 0;
+    }
     
     // a hack by Pedro Castro to figure out whether the current node is PV node or not 
     int pv_node = beta - alpha > 1;
@@ -3493,7 +3645,7 @@ static inline int negamax(int alpha, int beta, int depth)
 	int static_eval = evaluate();
     
     // evaluation pruning / static null move pruning
-	if (depth < 3 && !pv_node && !in_check &&  abs(beta - 1) > -infinity + 100)
+	if (depth < 3 && !pv_node && !in_check && abs(beta) < mate_score)
 	{   
         // define evaluation margin
 		int eval_margin = 120 * depth;
@@ -3504,8 +3656,8 @@ static inline int negamax(int alpha, int beta, int depth)
 			return static_eval - eval_margin;
 	}
     
-    // null move pruning
-    if (depth >= 3 && in_check == 0 && ply)
+    // null move pruning (in pawn endgames passing is often better than any move)
+    if (depth >= 3 && in_check == 0 && ply && has_non_pawn_material())
     {
         // preserve board state
         copy_board();
@@ -3708,7 +3860,7 @@ static inline int negamax(int alpha, int beta, int depth)
             // on quiet moves
             if (get_move_capture(move_list->moves[count]) == 0)
                 // store history moves
-                history_moves[get_move_piece(move_list->moves[count])][get_move_target(move_list->moves[count])] += depth;
+                add_history(move_list->moves[count], depth);
             
             // PV node (position)
             alpha = score;
@@ -3769,7 +3921,7 @@ static inline int negamax(int alpha, int beta, int depth)
 void search_position(int depth)
 {
     // search start time
-    int start = get_time_ms();
+    long long start = get_time_ms();
 
     // define best score variable
     int score = 0;
@@ -3797,30 +3949,43 @@ void search_position(int depth)
     // iterative deepening
     for (int current_depth = 1; current_depth <= depth; current_depth++)
     {
-        // printf("stoptime %d",stoptime);
-        // printf(" timeset %d\n",timeset);
-        // printf(" movetime %d\n",movetime);
         // if time is up
         if (stopped == 1)
 			// stop calculating and return best move so far 
 			break;
 		// *** check time control ***
-        if (timeset && get_time_ms() > stoptime) {
+        if (timeset && current_depth > 1 && get_time_ms() >= stoptime) {
             stopped = 1;
             break;
         }
-        // enable follow PV flag
-        follow_pv = 1;
         
-        // find best move within a given position
-        score = negamax(alpha, beta, current_depth);
- 
-        // we fell outside the window, so try again with a full-width window (and the same depth)
-        if ((score <= alpha) || (score >= beta)) {
-            alpha = -infinity;    
-            beta = infinity;      
-            continue;
+        // let communicate() know which iteration is running
+        root_depth = current_depth;
+        
+        while (1)
+        {
+            // enable follow PV flag
+            follow_pv = 1;
+            
+            // find best move within a given position
+            score = negamax(alpha, beta, current_depth);
+            
+            // search was interrupted, or the score is within the window
+            if (stopped || (score > alpha && score < beta))
+                break;
+            
+            // full window can't be widened any further
+            if (alpha == -infinity && beta == infinity)
+                break;
+            
+            // we fell outside the window, so try again with a full-width window (and the same depth)
+            alpha = -infinity;
+            beta = infinity;
         }
+        
+        // score of an unfinished iteration means nothing
+        if (stopped)
+            break;
         
         // set up the window for the next iteration
         alpha = score - 50;
@@ -3831,13 +3996,13 @@ void search_position(int depth)
         {
             // print search info
             if (score > -mate_value && score < -mate_score)
-                printf("info score mate %d depth %d nodes %lld time %d pv ", -(score + mate_value) / 2 - 1, current_depth, nodes, get_time_ms() - start);
+                printf("info score mate %d depth %d nodes %llu time %lld pv ", -(score + mate_value) / 2, current_depth, nodes, get_time_ms() - start);
             
             else if (score > mate_score && score < mate_value)
-                printf("info score mate %d depth %d nodes %lld time %d pv ", (mate_value - score) / 2 + 1, current_depth, nodes, get_time_ms() - start);   
+                printf("info score mate %d depth %d nodes %llu time %lld pv ", (mate_value - score) / 2 + 1, current_depth, nodes, get_time_ms() - start);   
             
             else
-                printf("info score cp %d depth %d nodes %lld time %d pv ", score, current_depth, nodes, get_time_ms() - start);
+                printf("info score cp %d depth %d nodes %llu time %lld pv ", score, current_depth, nodes, get_time_ms() - start);
             
             // loop over the moves within a PV line
             for (int count = 0; count < pv_length[0]; count++)
@@ -3852,14 +4017,24 @@ void search_position(int depth)
         }
     }
 
+    // "go infinite" ends only on "stop", even if there's nothing left to search
+    while (infinite && !stopped)
+    {
+        read_input();
+        if (!stopped) fill_input_buffer();
+    }
+
+    // best move, or any legal one if the very first iteration was interrupted
+    int best_move = pv_table[0][0] ? pv_table[0][0] : first_legal_move();
+
     // print best move
     printf("bestmove ");
     
-    if (pv_table[0][0])
-        print_move(pv_table[0][0]);
+    if (best_move)
+        print_move(best_move);
     
     else
-        // shouldn't get here
+        // checkmate or stalemate on the board
         printf("(none)");
     
     printf("\n");
@@ -3876,6 +4051,9 @@ void search_position(int depth)
 // parse user/GUI move string input (e.g. "e7e8q")
 int parse_move(char *move_string)
 {
+    // too short to be a move
+    if (strlen(move_string) < 4) return 0;
+    
     // create move list instance
     moves move_list[1];
     
@@ -3942,10 +4120,13 @@ int parse_move(char *move_string)
 void parse_position(char *command)
 {
     // shift pointer to the right where next token begins
-    command += 9;
+    command += 8;
     
     // init pointer to the current character in the command string
     char *current_char = command;
+    
+    // skip extra spaces
+    while (*command == ' ') command++;
     
     // parse UCI "startpos" command
     if (strncmp(command, "startpos", 8) == 0)
@@ -3967,10 +4148,15 @@ void parse_position(char *command)
         else
         {
             // shift pointer to the right where next token begins
-            current_char += 4;
+            current_char += 3;
             
             // init chess board with position from FEN string
-            parse_fen(current_char);
+            if (!parse_fen(current_char))
+            {
+                // keep the previous position
+                printf("info string invalid FEN ignored:%s\n", current_char);
+                return;
+            }
         }
     }
     
@@ -3981,33 +4167,53 @@ void parse_position(char *command)
     if (current_char != NULL)
     {
         // shift pointer to the right where next token begins
-        current_char += 6;
+        current_char += 5;
         
         // loop over moves within a move string
         while(*current_char)
         {
+            // skip spaces between moves
+            if (*current_char == ' ')
+            {
+                current_char++;
+                continue;
+            }
+            
+            // key of the position before the move
+            U64 previous_key = hash_key;
+            
             // parse next move
             int move = parse_move(current_char);
             
-            // if no more moves
-            if (move == 0)
-                // break out of the loop
-                break;
-            
-            // increment repetition index
-            repetition_index++;
-            
-            // wtire hash key into a repetition table
-            repetition_table[repetition_index] = hash_key;
-            
             // make move on the chess board
-            make_move(move, all_moves);
+            if (move == 0 || !make_move(move, all_moves))
+            {
+                printf("info string illegal move ignored: %s\n", current_char);
+                break;
+            }
             
-            // move current character mointer to the end of current move
+            // positions before an irreversible move can't be repeated
+            if (fifty == 0)
+                repetition_index = 0;
+            
+            else
+            {
+                // drop the oldest positions to leave enough room for the search
+                if (repetition_index >= repetition_table_size / 2)
+                {
+                    int dropped = repetition_table_size / 4;
+                    memmove(repetition_table + 1, repetition_table + 1 + dropped,
+                            (repetition_index - dropped) * sizeof(U64));
+                    repetition_index -= dropped;
+                }
+                
+                // write hash key into a repetition table
+                repetition_index++;
+                repetition_table[repetition_index] = previous_key;
+            }
+            
+            // move current character pointer to the end of current move
             while (*current_char && *current_char != ' ') current_char++;
-            
-            // go to the next move
-            current_char++;
         }        
     }
     
@@ -4019,7 +4225,9 @@ void parse_position(char *command)
 void reset_time_control()
 {
     // reset timing
-    quit = 0;
+    infinite = 0;
+    open_ended = 0;
+    node_limit = 0;
     movestogo = 30;
     movetime = -1;
     ttime = -1;
@@ -4030,119 +4238,117 @@ void reset_time_control()
     stopped = 0;
 }
 
+// find a "go" parameter, returns pointer to the text after it (NULL if it's missing)
+static char *find_go_parameter(char *command, const char *name)
+{
+    size_t length = strlen(name);
+    
+    while ((command = strchr(command, ' ')) != NULL)
+    {
+        while (*command == ' ') command++;
+        
+        // match the whole word only
+        if (strncmp(command, name, length) == 0 && (command[length] == ' ' || command[length] == '\0'))
+            return command + length;
+    }
+    
+    return NULL;
+}
+
 // parse UCI command "go"
 void parse_go(char *command)
 {
+    // time reserved for GUI and operating system delays (ms)
+    const int move_overhead = 50;
+    
     // reset time control
     reset_time_control();
     
-    // init parameters
-    int depth = -1;
-    int wtime = -1;
-    int btime = -1;
-    // init argument
-    char *argument = NULL;
-
-    // infinite search
-    if ((argument = strstr(command,"infinite"))) {}
-
-    // match UCI "binc" command
-    if ((argument = strstr(command,"binc")) && side == black)
-        // parse black time increment
-        inc = atoi(argument + 5);
-
-    // match UCI "winc" command
-    if ((argument = strstr(command,"winc")) && side == white)
-        // parse white time increment
-        inc = atoi(argument + 5);
-
-    // match UCI "wtime" command
-    if ((argument = strstr(command,"wtime")) && side == white)
-        // parse white time limit
-        ttime = atoi(argument + 6);
-
-    // match UCI "btime" command
-    if ((argument = strstr(command,"btime")) && side == black)
-        // parse black time limit
-        ttime = atoi(argument + 6);
-
-    // match UCI "movestogo" command
-    if ((argument = strstr(command,"movestogo")))
-        // parse number of moves to go
-        movestogo = atoi(argument + 10);
-
-    // match UCI "movetime" command
-    if ((argument = strstr(command,"movetime")))
-        // parse amount of time allowed to spend to make a move
-        movetime = atoi(argument + 9);
-
-    // match UCI "depth" command
-    if ((argument = strstr(command,"depth")))
-        // parse search depth
-        depth = atoi(argument + 6);
-
-    // if move time is not available
-    if(movetime != -1)
-    {
-        // set time equal to move time
-        ttime = movetime;
-
-        // set moves to go to 1
-        movestogo = 1;
-    }
-
     // init start time
     starttime = get_time_ms();
-
+    
     // init search depth
-    depth = depth;
+    int depth = -1;
+    
+    // init argument
+    char *argument = NULL;
+    
+    // count leaf nodes instead of searching
+    if ((argument = find_go_parameter(command, "perft")))
+    {
+        int perft_depth = atoi(argument);
+        if (perft_depth > 0) perft_test(perft_depth);
+        return;
+    }
 
-    // if time control is available
-    if(ttime != -1)
+    // infinite search
+    if (find_go_parameter(command, "infinite"))
+        infinite = 1;
+
+    // match UCI "winc" & "binc" commands
+    if ((argument = find_go_parameter(command, (side == white) ? "winc" : "binc")))
+        inc = atoi(argument);
+
+    // match UCI "movestogo" command
+    if ((argument = find_go_parameter(command, "movestogo")))
+        movestogo = atoi(argument);
+
+    // match UCI "nodes" command
+    if ((argument = find_go_parameter(command, "nodes")))
+        node_limit = strtoull(argument, NULL, 10);
+
+    // match UCI "depth" command
+    if ((argument = find_go_parameter(command, "depth")))
+        depth = atoi(argument);
+
+    // match UCI "movetime" command
+    if ((argument = find_go_parameter(command, "movetime")))
     {
         // flag we're playing with time control
         timeset = 1;
-
-        // set up timing
-        ttime /= movestogo;
+        movetime = atoi(argument);
         
         // lag compensation
-        ttime -= 50;
-        
-        // if time is up
-        if (time < 0)
-        {
-            // restore negative time to 0
-            ttime = 0;
-            
-            // inc lag compensation on 0+inc time controls
-            inc -= 50;
-            
-            // timing for 0 seconds left and no inc
-            if (inc < 0) inc = 1;
-        }
-        
-        // init stoptime
-        stoptime = starttime + ttime + inc;        
+        ttime = (movetime > 2 * move_overhead) ? movetime - move_overhead : movetime / 2;
     }
+    
+    // match UCI "wtime" & "btime" commands
+    else if ((argument = find_go_parameter(command, (side == white) ? "wtime" : "btime")))
+    {
+        // flag we're playing with time control
+        timeset = 1;
+        
+        int time_left = atoi(argument);
+        
+        // number of moves the time has to last for
+        if (movestogo < 1) movestogo = 30;
+        
+        // share of the remaining time, with lag compensation
+        ttime = time_left / movestogo + inc - move_overhead;
+        
+        // increment is added after the move, so it can't be spent in advance
+        if (ttime > time_left - move_overhead) ttime = time_left - move_overhead;
+    }
+    
+    if (timeset)
+    {
+        if (ttime < 1) ttime = 1;
+        stoptime = starttime + ttime;
+    }
+    
+    // GUI input is the only thing that can end the search
+    open_ended = infinite || (depth == -1 && !timeset && !node_limit);
 
-    // if depth is not available
-    if(depth == -1)
-        // set depth to 64 plies (takes ages to complete...)
+    // if depth is not available use the "Depth" option
+    if (depth == -1)
         depth = fixedDepth;
-
-    // print debug info
-    // printf("time: %d  inc: %d  start: %u  stop: %u  depth: %d  timeset:%d\n",
-    //         ttime, inc, starttime, stoptime, depth, timeset);
+    
+    // search arrays can't hold more plies
+    if (depth < 1) depth = 1;
+    if (depth > max_ply) depth = max_ply;
 
     // search position
     search_position(depth);
-}
-
-static void set_eval_file_path(const char *path)
-{
-    strncpy(evalFile, path, sizeof(evalFile) - 1);
-    evalFile[sizeof(evalFile) - 1] = '\0';
 }
 
 static int has_tcennue_extension(const char *path)
@@ -4159,6 +4365,8 @@ static int load_tce_eval_file(const char *path)
 {
     if (tce_nnue_load(path) == 0)
     {
+        // scores of the previous network are useless now
+        clear_hash_table();
         tceNnueLoaded = 1;
         tceNnueFallbackWarned = 0;
         printf("info string loaded TCE NNUE %s\n", path);
@@ -4171,88 +4379,105 @@ static int load_tce_eval_file(const char *path)
     return 1;
 }
 
+// default network is active (it may have been found next to the engine)
+static int has_default_eval_file_loaded()
+{
+    size_t length = strlen(stockfishEvalFile), name_length = strlen(default_eval_file);
+    
+    return stockfishNnueLoaded && length >= name_length &&
+           strcmp(stockfishEvalFile + length - name_length, default_eval_file) == 0;
+}
+
+static int load_stockfish_eval_file(const char *path)
+{
+    if (init_nnue(path) == 0)
+    {
+        // scores of the previous network are useless now
+        clear_hash_table();
+        stockfishNnueLoaded = 1;
+        snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
+        printf("info string loaded Stockfish NNUE %s\n", path);
+        fflush(stdout);
+        return 0;
+    }
+
+    printf("info string failed to load Stockfish NNUE %s; keeping previous evaluator\n", path);
+    fflush(stdout);
+    return 1;
+}
+
 static void set_eval_backend(const char *backend)
 {
     if (strcmp(backend, "stockfish") == 0)
-    {
         evalBackend = eval_backend_stockfish;
-        tceNnueFallbackWarned = 0;
-        init_nnue(evalFile);
-        printf("info string EvalBackend set to stockfish\n");
-        fflush(stdout);
-    }
     else if (strcmp(backend, "tce") == 0)
-    {
         evalBackend = eval_backend_tce;
-        tceNnueFallbackWarned = 0;
-        if (!tceNnueLoaded && has_tcennue_extension(evalFile))
-            load_tce_eval_file(evalFile);
-        else if (!tceNnueLoaded)
-        {
-            printf("info string EvalBackend tce selected; set EvalFile to a .tcennue file\n");
-            fflush(stdout);
-        }
-        printf("info string EvalBackend set to tce\n");
-        fflush(stdout);
-    }
     else
     {
         printf("info string unknown EvalBackend %s\n", backend);
         fflush(stdout);
+        return;
     }
+
+    // scores of the previous backend are useless now
+    clear_hash_table();
+    tceNnueFallbackWarned = 0;
+
+    if (evalBackend == eval_backend_tce && !tceNnueLoaded)
+        printf("info string EvalBackend tce selected; set EvalFile to a .tcennue file\n");
+
+    printf("info string EvalBackend set to %s\n", backend);
+    fflush(stdout);
 }
 
+// file extension tells which backend the network belongs to
 static void set_eval_file(const char *path)
 {
-    if (evalBackend == eval_backend_tce)
-    {
-        if (load_tce_eval_file(path) == 0)
-            set_eval_file_path(path);
-    }
-    else
-    {
-        set_eval_file_path(path);
-        init_nnue(evalFile);
-        printf("info string loaded Stockfish NNUE %s\n", evalFile);
-        fflush(stdout);
-    }
+    if (has_tcennue_extension(path))
+        load_tce_eval_file(path);
+    
+    // GUIs often send the default value back, it's loaded already
+    else if (strcmp(path, default_eval_file) != 0 || !has_default_eval_file_loaded())
+        load_stockfish_eval_file(path);
 }
 
 // main UCI loop
 void uci_loop()
 {
-    // just make it big enough
-    #define INPUT_BUFFER 10000
-    
     // max hash MB
     int max_hash = 1024;
     
     // default MB value
     int mb = 64;
 
-    // reset STDIN & STDOUT buffers
-    setbuf(stdin, NULL);
+    // reset STDOUT buffer
     setbuf(stdout, NULL);
     
-    // define user / GUI input buffer
-    char input[INPUT_BUFFER];
+    // user / GUI input line
+    char *input;
 
     // main loop
-    while (1)
+    while (!quit)
     {
-        // reset user /GUI input
-        memset(input, 0, sizeof(input));
-        
         // make sure output reaches the GUI
         fflush(stdout);
         
         // get user / GUI input
-        if (!fgets(input, INPUT_BUFFER, stdin))
-            // continue the loop
+        input = next_input_line(0);
+        
+        if (input == NULL)
+        {
+            // no more commands will come
+            if (input_closed)
+                break;
+            
+            // wait for more input
+            fill_input_buffer();
             continue;
+        }
         
         // make sure input is available
-        if (input[0] == '\n')
+        if (input[0] == '\0')
             // continue the loop
             continue;
         
@@ -4267,10 +4492,8 @@ void uci_loop()
         else if (strncmp(input, "position", 8) == 0)
         {
             // call parse position function
+            // (hash table is kept, it's still useful for the next move)
             parse_position(input);
-        
-            // clear hash table
-            clear_hash_table();
         }
         // parse UCI "ucinewgame" command
         else if (strncmp(input, "ucinewgame", 10) == 0)
@@ -4285,6 +4508,13 @@ void uci_loop()
         else if (strncmp(input, "go", 2) == 0)
             // call parse go function
             parse_go(input);
+        
+        // print static evaluation of the current position (not a part of UCI, for tests)
+        else if (strncmp(input, "eval", 4) == 0)
+        {
+            int score = evaluate();
+            printf("info string eval %d\n", score);
+        }
         
         // parse UCI "quit" command
         else if (strncmp(input, "quit", 4) == 0)
@@ -4312,7 +4542,7 @@ void uci_loop()
             if(mb > max_hash) mb = max_hash;
             
             // set hash table size in MB
-            printf("    Set hash table size to %dMB\n", mb);
+            printf("info string hash table size set to %dMB\n", mb);
             init_hash_table(mb);
         }
         else if (strstr(input, "setoption name EvalBackend") != NULL) {
@@ -4321,9 +4551,18 @@ void uci_loop()
                 set_eval_backend(value);
         }
         else if (strstr(input, "setoption name EvalFile") != NULL) {
-            char value[256];
-            if (sscanf(input, "setoption name EvalFile value %255s", value) == 1)
-                set_eval_file(value);
+            // the path may contain spaces
+            char *value = strstr(input, "value ");
+            if (value != NULL)
+            {
+                value += 6;
+                while (*value == ' ') value++;
+                
+                size_t length = strlen(value);
+                while (length && value[length - 1] == ' ') value[--length] = '\0';
+                
+                if (length) set_eval_file(value);
+            }
         }
         else if (strstr(input, "setoption name Depth") != NULL)
         {
@@ -4350,7 +4589,7 @@ void uci_loop()
 \**********************************/
 
 // init all variables
-void init_all()
+void init_all(const char *engine_path)
 {
     // init leaper pieces attacks
     init_leapers_attacks();
@@ -4366,7 +4605,37 @@ void init_all()
     init_hash_table(64);
     
     // init NNUE weights
-    init_nnue("nn-eba324f53044.nnue");
+    if (init_nnue(default_eval_file) == 0)
+        stockfishNnueLoaded = 1;
+    
+    // GUIs may start the engine from another folder, so look next to the engine too
+    else
+    {
+        const char *slash = strrchr(engine_path, '/');
+        
+        #ifdef _WIN32
+            const char *backslash = strrchr(engine_path, '\\');
+            if (slash == NULL || (backslash != NULL && backslash > slash)) slash = backslash;
+        #endif
+        
+        if (slash != NULL)
+        {
+            char path[4096];
+            snprintf(path, sizeof(path), "%.*s%s", (int)(slash - engine_path + 1), engine_path, default_eval_file);
+            
+            if (init_nnue(path) == 0)
+            {
+                stockfishNnueLoaded = 1;
+                snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
+            }
+        }
+    }
+    
+    if (!stockfishNnueLoaded)
+        printf("info string ERROR: %s not found, playing by material only\n", default_eval_file);
+    
+    // the board is ready even if "go" comes before "position"
+    parse_fen(start_position);
 }
 
 
@@ -4378,10 +4647,10 @@ void init_all()
  ==================================
 \**********************************/
 
-int main()
+int main(int argc, char **argv)
 {
     // init all
-    init_all();
+    init_all(argc > 0 ? argv[0] : "");
     
     // connect to GUI
     uci_loop();

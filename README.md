@@ -14,8 +14,11 @@ TOTO
 ├── makefile                  # Make configuration file
 ├── toto.c                    # toto chess engine file
 ├── nnue_eval.c               #stockfish nnue wrapper implementations
-├── nnue_eval.                #stockfish nnue wrapper header
+├── nnue_eval.h               #stockfish nnue wrapper header
 ├── nn-eba324f53044.nnue      #stockfish nnue file
+├── tce_nnue                  #TCE-owned nnue evaluation
+├── tools/nnue_train          #TCE-owned nnue training tools
+├── tests                     #automated tests
 └── README.md                 # Documentation for the project
 ```
 
@@ -29,7 +32,7 @@ TOTO
 
 2. **Build the project using Make:**
    ```
-   make clear
+   make clean
    make
    ```
 
@@ -66,7 +69,33 @@ TOTO
 6. **go command**
    ```
    go depth 8
+   go movetime 1000
+   go wtime 60000 btime 60000 winc 1000 binc 1000
+   go nodes 100000
+   go infinite
    ```
+7. **stop and quit commands** also work during a search
+8. **commands for testing** (not a part of UCI)
+   ```
+   go perft 5
+   eval
+   ```
+
+## Build options
+
+`make` builds for your own CPU. To build for another one, use `make ARCH=avx2` (any
+x86-64 CPU with AVX2), `make ARCH=neon` (64 bit ARM, Apple Silicon included) or
+`make ARCH=generic` (any CPU, evaluation is several times slower).
+
+## Tests
+
+```
+make test            # needs Python 3
+make test-sanitize   # the same tests with memory checks
+```
+
+[docs/BUG_AUDIT.md](docs/BUG_AUDIT.md) lists the bugs the tests protect from.
+
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a pull request or open an issue for any suggestions or improvements.

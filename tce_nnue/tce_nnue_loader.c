@@ -12,9 +12,8 @@ typedef struct {
     TceNnueTensorInfo tensors[TCE_NNUE_TENSOR_COUNT];
     unsigned char checksum[TCE_NNUE_CHECKSUM_SIZE];
     char *metadata_json;
-    unsigned char *file_bytes;
-    size_t file_size;
-    size_t payload_offset;
+    TceNnueScales scales;
+    unsigned char *payload;
     size_t payload_size;
     int loaded;
 } TceNnueLoadedFile;
@@ -339,6 +338,121 @@ static int verify_tensors(const TceNnueTensorInfo tensors[TCE_NNUE_TENSOR_COUNT]
     return 0;
 }
 
+/* Check that every tensor has the shape and size inference will read. */
+static int verify_shapes(const TceNnueFileHeader *header,
+                         const TceNnueTensorInfo tensors[TCE_NNUE_TENSOR_COUNT])
+{
+    const struct {
+        uint32_t rank;
+        uint32_t shape[2];
+    } expected[TCE_NNUE_TENSOR_COUNT] = {
+        { 2, { header->feature_count, header->half_dim } },
+        { 2, { header->hidden1_dim, header->half_dim * 2 } },
+        { 1, { header->hidden1_dim, 1 } },
+        { 2, { header->hidden2_dim, header->hidden1_dim } },
+        { 1, { header->hidden2_dim, 1 } },
+        { 2, { 1, header->hidden2_dim } },
+        { 1, { 1, 1 } }
+    };
+    /* The engine emits feature ids for this exact feature set. */
+    const int bad_dimensions =
+        header->feature_count != TCE_NNUE_FEATURE_COUNT || header->output_dim != 1 ||
+        header->half_dim < 1 || header->half_dim > TCE_NNUE_MAX_DIM ||
+        header->hidden1_dim < 1 || header->hidden1_dim > TCE_NNUE_MAX_DIM ||
+        header->hidden2_dim < 1 || header->hidden2_dim > TCE_NNUE_MAX_DIM;
+
+    if (bad_dimensions) {
+        fprintf(stderr, "tce_nnue: unsupported network dimensions\n");
+        return 1;
+    }
+
+    for (uint32_t i = 0; i < TCE_NNUE_TENSOR_COUNT; i++) {
+        const uint64_t element_size = strcmp(tensors[i].dtype, "int32") == 0 ? 4 : 2;
+        uint64_t elements = expected[i].shape[0];
+        int matches = tensors[i].rank == expected[i].rank &&
+                      tensors[i].shape[0] == expected[i].shape[0];
+
+        if (expected[i].rank == 2) {
+            matches = matches && tensors[i].shape[1] == expected[i].shape[1];
+            elements *= expected[i].shape[1];
+        }
+
+        if (!matches || tensors[i].size != elements * element_size) {
+            fprintf(stderr, "tce_nnue: tensor %s does not match the header\n",
+                    tensors[i].name);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int json_scale(const char *scales, const char *key, double *out)
+{
+    char pattern[64];
+    const char *p;
+    char *end;
+
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    p = strstr(scales, pattern);
+    if (!p)
+        return 1;
+    p = skip_ws(p + strlen(pattern));
+    if (*p != ':')
+        return 1;
+    p = skip_ws(p + 1);
+    *out = strtod(p, &end);
+    return end == p;
+}
+
+static int parse_scales(const char *metadata, TceNnueScales *scales)
+{
+    const char *json = strstr(metadata, "\"weight_scales\"");
+
+    if (!json ||
+        json_scale(json, "ft_weight", &scales->ft_weight) ||
+        json_scale(json, "hidden1_weight", &scales->hidden1_weight) ||
+        json_scale(json, "hidden1_bias", &scales->hidden1_bias) ||
+        json_scale(json, "hidden2_weight", &scales->hidden2_weight) ||
+        json_scale(json, "hidden2_bias", &scales->hidden2_bias) ||
+        json_scale(json, "output_weight", &scales->output_weight) ||
+        json_scale(json, "output_bias", &scales->output_bias)) {
+        fprintf(stderr, "tce_nnue: failed to parse quantization scales\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * File offsets depend on the metadata length, so tensors in the file can be
+ * misaligned. Copy them to aligned offsets and update the tensor directory.
+ */
+static unsigned char *copy_tensors(const unsigned char *payload,
+                                   TceNnueTensorInfo tensors[TCE_NNUE_TENSOR_COUNT],
+                                   size_t *copied_size)
+{
+    size_t total = 0;
+    size_t offset = 0;
+    unsigned char *copy;
+
+    for (uint32_t i = 0; i < TCE_NNUE_TENSOR_COUNT; i++)
+        total += ((size_t)tensors[i].size + 15) & ~(size_t)15;
+
+    copy = (unsigned char *)malloc(total);
+    if (!copy)
+        return NULL;
+
+    for (uint32_t i = 0; i < TCE_NNUE_TENSOR_COUNT; i++) {
+        memcpy(copy + offset, payload + tensors[i].offset, (size_t)tensors[i].size);
+        tensors[i].offset = offset;
+        offset += ((size_t)tensors[i].size + 15) & ~(size_t)15;
+    }
+
+    *copied_size = total;
+    return copy;
+}
+
 /*
  * Minimal SHA256 implementation for loader validation.
  * Based on the FIPS 180-4 round function and kept local to avoid dependencies.
@@ -481,6 +595,7 @@ int tce_nnue_loader_load(const char *path)
     size_t size = 0;
     TceNnueLoadedFile next;
     size_t metadata_offset = TCE_NNUE_HEADER_SIZE;
+    size_t payload_offset;
 
     memset(&next, 0, sizeof(next));
 
@@ -497,10 +612,8 @@ int tce_nnue_loader_load(const char *path)
         return 1;
     }
 
-    next.file_bytes = bytes;
-    next.file_size = size;
-    next.payload_offset = metadata_offset + (size_t)next.header.metadata_size;
-    next.payload_size = size - next.payload_offset - TCE_NNUE_CHECKSUM_SIZE;
+    payload_offset = metadata_offset + (size_t)next.header.metadata_size;
+    next.payload_size = size - payload_offset - TCE_NNUE_CHECKSUM_SIZE;
     memcpy(next.checksum, bytes + size - TCE_NNUE_CHECKSUM_SIZE, TCE_NNUE_CHECKSUM_SIZE);
 
     next.metadata_json = (char *)malloc((size_t)next.header.metadata_size + 1);
@@ -514,9 +627,19 @@ int tce_nnue_loader_load(const char *path)
 
     if (parse_tensors(next.metadata_json, next.tensors) ||
         verify_tensors(next.tensors, next.payload_size) ||
+        verify_shapes(&next.header, next.tensors) ||
+        parse_scales(next.metadata_json, &next.scales) ||
         verify_checksum(bytes, size)) {
         free(next.metadata_json);
         free(bytes);
+        return 1;
+    }
+
+    next.payload = copy_tensors(bytes + payload_offset, next.tensors, &next.payload_size);
+    free(bytes);
+    if (!next.payload) {
+        fprintf(stderr, "tce_nnue: out of memory for tensors\n");
+        free(next.metadata_json);
         return 1;
     }
 
@@ -549,7 +672,7 @@ int tce_nnue_loader_load(const char *path)
 void tce_nnue_loader_free(void)
 {
     free(g_nnue.metadata_json);
-    free(g_nnue.file_bytes);
+    free(g_nnue.payload);
     memset(&g_nnue, 0, sizeof(g_nnue));
 }
 
@@ -563,9 +686,14 @@ const TceNnueTensorInfo *tce_nnue_loader_tensors(void)
     return g_nnue.loaded ? g_nnue.tensors : NULL;
 }
 
+const TceNnueScales *tce_nnue_loader_scales(void)
+{
+    return g_nnue.loaded ? &g_nnue.scales : NULL;
+}
+
 const unsigned char *tce_nnue_loader_payload(void)
 {
-    return g_nnue.loaded ? g_nnue.file_bytes + g_nnue.payload_offset : NULL;
+    return g_nnue.loaded ? g_nnue.payload : NULL;
 }
 
 size_t tce_nnue_loader_payload_size(void)

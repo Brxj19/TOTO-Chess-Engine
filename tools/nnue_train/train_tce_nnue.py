@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from tce_nnue_train.dataset import TceNnueFeatureDataset, collate_feature_batch  # noqa: E402
 from tce_nnue_train.features import FEATURE_COUNT  # noqa: E402
 from tce_nnue_train.model import TceNnueModel  # noqa: E402
+from tce_nnue_train.split import grouped_split  # noqa: E402
 from tce_nnue_train.train import forward_model, move_batch_to_device, resolve_device  # noqa: E402
 
 
@@ -91,14 +92,9 @@ def validate_args(args: TrainArgs) -> None:
 
 
 def split_dataset(dataset: TceNnueFeatureDataset, val_ratio: float, seed: int):
-    val_size = int(len(dataset) * val_ratio)
-    if val_ratio > 0 and val_size == 0 and len(dataset) > 1:
-        val_size = 1
-    train_size = len(dataset) - val_size
-    if train_size < 1:
-        raise ValueError("training split is empty")
-    generator = torch.Generator().manual_seed(seed)
-    return random_split(dataset, [train_size, val_size], generator=generator)
+    # copies of one position must not end up on both sides
+    train_rows, val_rows = grouped_split(dataset.fens, len(dataset), val_ratio, seed)
+    return Subset(dataset, train_rows), Subset(dataset, val_rows)
 
 
 def make_loader(dataset, batch_size: int, shuffle: bool, seed: int, num_workers: int) -> DataLoader:

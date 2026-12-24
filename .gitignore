@@ -19,3 +19,7 @@ data/
 
 # Local editor/OS noise
 .DS_Store
+
+# Build tracking files
+*.d
+.build-flags

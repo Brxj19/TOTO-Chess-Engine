@@ -9,6 +9,9 @@
 #define TCE_NNUE_HEADER_SIZE 52u
 #define TCE_NNUE_CHECKSUM_SIZE 32u
 #define TCE_NNUE_TENSOR_COUNT 7u
+/* king squares * perspective-relative piece types * squares */
+#define TCE_NNUE_FEATURE_COUNT (64u * 12u * 64u)
+#define TCE_NNUE_MAX_DIM 4096u
 
 enum {
     TCE_NNUE_TENSOR_FT_WEIGHT,
