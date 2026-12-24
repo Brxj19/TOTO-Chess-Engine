@@ -20,7 +20,7 @@ jobs:
           - { name: Linux AVX2, os: ubuntu-latest, command: make test ARCH=avx2 }
           - { name: Linux generic, os: ubuntu-latest, command: make test ARCH=generic }
           - { name: Linux memory checks, os: ubuntu-latest, command: make test-sanitize ARCH=avx2 }
-          - { name: Mac Apple Silicon, os: macos-latest, command: make test }
+          - { name: Mac Apple Silicon, os: macos-15, command: make test }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
