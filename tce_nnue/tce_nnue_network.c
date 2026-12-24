@@ -10,19 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define TCE_NNUE_MAX_CP 1000000.0
 #define TCE_NNUE_STACK_HALF_DIM 256
 #define TCE_NNUE_STACK_HIDDEN1_DIM 128
 #define TCE_NNUE_STACK_HIDDEN2_DIM 64
-
-typedef struct {
-    double ft_weight;
-    double hidden1_weight;
-    double hidden1_bias;
-    double hidden2_weight;
-    double hidden2_bias;
-    double output_weight;
-    double output_bias;
-} TceNnueScales;
 
 static double clipped_relu(double value)
 {
@@ -33,51 +24,6 @@ static double clipped_relu(double value)
     return value;
 }
 
-static int parse_json_double(const char *json, const char *key, double *out)
-{
-    char pattern[64];
-    const char *p;
-    char *end;
-
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    p = strstr(json, "\"weight_scales\"");
-    if (!p)
-        return 1;
-    p = strstr(p, pattern);
-    if (!p)
-        return 1;
-    p = strchr(p + strlen(pattern), ':');
-    if (!p)
-        return 1;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    *out = strtod(p, &end);
-    if (end == p)
-        return 1;
-    return 0;
-}
-
-static int load_scales(TceNnueScales *scales)
-{
-    const char *json = tce_nnue_loader_metadata_json();
-    if (!json)
-        return 1;
-
-    if (parse_json_double(json, "ft_weight", &scales->ft_weight) ||
-        parse_json_double(json, "hidden1_weight", &scales->hidden1_weight) ||
-        parse_json_double(json, "hidden1_bias", &scales->hidden1_bias) ||
-        parse_json_double(json, "hidden2_weight", &scales->hidden2_weight) ||
-        parse_json_double(json, "hidden2_bias", &scales->hidden2_bias) ||
-        parse_json_double(json, "output_weight", &scales->output_weight) ||
-        parse_json_double(json, "output_bias", &scales->output_bias)) {
-        fprintf(stderr, "tce_nnue: failed to parse quantization scales\n");
-        return 1;
-    }
-
-    return 0;
-}
-
 static const void *tensor_ptr(int tensor_index)
 {
     const unsigned char *payload = tce_nnue_loader_payload();
@@ -85,49 +31,6 @@ static const void *tensor_ptr(int tensor_index)
     if (!payload || !tensors)
         return NULL;
     return payload + tensors[tensor_index].offset;
-}
-
-static int validate_shapes(const TceNnueFileHeader *header,
-                           const TceNnueTensorInfo *tensors)
-{
-    if (header->output_dim != 1) {
-        fprintf(stderr, "tce_nnue: only output_dim=1 is supported\n");
-        return 1;
-    }
-
-    if (tensors[TCE_NNUE_TENSOR_FT_WEIGHT].rank != 2 ||
-        tensors[TCE_NNUE_TENSOR_FT_WEIGHT].shape[0] != header->feature_count ||
-        tensors[TCE_NNUE_TENSOR_FT_WEIGHT].shape[1] != header->half_dim)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_HIDDEN1_WEIGHT].rank != 2 ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN1_WEIGHT].shape[0] != header->hidden1_dim ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN1_WEIGHT].shape[1] != header->half_dim * 2)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_HIDDEN1_BIAS].rank != 1 ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN1_BIAS].shape[0] != header->hidden1_dim)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_HIDDEN2_WEIGHT].rank != 2 ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN2_WEIGHT].shape[0] != header->hidden2_dim ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN2_WEIGHT].shape[1] != header->hidden1_dim)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_HIDDEN2_BIAS].rank != 1 ||
-        tensors[TCE_NNUE_TENSOR_HIDDEN2_BIAS].shape[0] != header->hidden2_dim)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_OUTPUT_WEIGHT].rank != 2 ||
-        tensors[TCE_NNUE_TENSOR_OUTPUT_WEIGHT].shape[0] != 1 ||
-        tensors[TCE_NNUE_TENSOR_OUTPUT_WEIGHT].shape[1] != header->hidden2_dim)
-        return 1;
-
-    if (tensors[TCE_NNUE_TENSOR_OUTPUT_BIAS].rank != 1 ||
-        tensors[TCE_NNUE_TENSOR_OUTPUT_BIAS].shape[0] != 1)
-        return 1;
-
-    return 0;
 }
 
 static double dense_from_int_acc(
@@ -188,7 +91,7 @@ int tce_nnue_evaluate_sparse(
     const int32_t *hidden2_bias;
     const int16_t *output_weight;
     const int32_t *output_bias;
-    TceNnueScales scales;
+    const TceNnueScales *scales = tce_nnue_loader_scales();
     int32_t white_acc_stack[TCE_NNUE_STACK_HALF_DIM];
     int32_t black_acc_stack[TCE_NNUE_STACK_HALF_DIM];
     double hidden1_stack[TCE_NNUE_STACK_HIDDEN1_DIM];
@@ -208,7 +111,7 @@ int tce_nnue_evaluate_sparse(
         return 1;
     }
 
-    if (!tce_nnue_loader_is_loaded() || !header || !tensors) {
+    if (!tce_nnue_loader_is_loaded() || !header || !tensors || !scales) {
         fprintf(stderr, "tce_nnue: no .tcennue file loaded\n");
         return 1;
     }
@@ -218,14 +121,8 @@ int tce_nnue_evaluate_sparse(
         return 1;
     }
 
-    if (validate_shapes(header, tensors)) {
-        fprintf(stderr, "tce_nnue: tensor shapes do not match header\n");
-        return 1;
-    }
-
     if (tce_nnue_validate_features(white_features, white_count, (int)header->feature_count) ||
-        tce_nnue_validate_features(black_features, black_count, (int)header->feature_count) ||
-        load_scales(&scales))
+        tce_nnue_validate_features(black_features, black_count, (int)header->feature_count))
         return 1;
 
     ft_weight = (const int16_t *)tensor_ptr(TCE_NNUE_TENSOR_FT_WEIGHT);
@@ -266,21 +163,29 @@ int tce_nnue_evaluate_sparse(
     for (uint32_t row = 0; row < header->hidden1_dim; row++) {
         hidden1[row] = clipped_relu(dense_from_int_acc(
             hidden1_weight, hidden1_bias, (int)row, stm_acc, opp_acc,
-            (int)header->half_dim, &scales));
+            (int)header->half_dim, scales));
     }
 
     for (uint32_t row = 0; row < header->hidden2_dim; row++) {
         hidden2[row] = clipped_relu(dense_from_double(
             hidden2_weight, hidden2_bias, (int)row, hidden1,
-            (int)header->hidden1_dim, scales.hidden2_weight,
-            scales.hidden2_bias));
+            (int)header->hidden1_dim, scales->hidden2_weight,
+            scales->hidden2_bias));
     }
 
     output = dense_from_double(
         output_weight, output_bias, 0, hidden2, (int)header->hidden2_dim,
-        scales.output_weight, scales.output_bias);
+        scales->output_weight, scales->output_bias);
 
-    *out_cp = (int)llround(output * header->target_scale);
+    output *= header->target_scale;
+
+    // an extreme network output must not overflow the integer score
+    if (output > TCE_NNUE_MAX_CP)
+        output = TCE_NNUE_MAX_CP;
+    if (output < -TCE_NNUE_MAX_CP)
+        output = -TCE_NNUE_MAX_CP;
+
+    *out_cp = (int)llround(output);
     result = 0;
 
 done:

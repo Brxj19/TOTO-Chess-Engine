@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux AVX2, os: ubuntu-latest, command: make test ARCH=avx2 }
+          - { name: Linux generic, os: ubuntu-latest, command: make test ARCH=generic }
+          - { name: Linux memory checks, os: ubuntu-latest, command: make test-sanitize ARCH=avx2 }
+          - { name: Mac Apple Silicon, os: macos-15, command: make test }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install chess tqdm
+      - run: ${{ matrix.command }}

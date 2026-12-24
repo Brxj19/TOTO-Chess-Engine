@@ -151,7 +151,7 @@ typedef uint16_t mask_t;
 #define vec_add_16(a,b) vaddq_s16(a,b)
 #define vec_sub_16(a,b) vsubq_s16(a,b)
 #define vec_packs(a,b) vcombine_s8(vqmovn_s16(a),vqmovn_s16(b))
-#define vec_mask_pos(a) neon_movemask(vcgtq_s8(a,vdupq_n_u8(0)))
+#define vec_mask_pos(a) neon_movemask(vcgtq_s8(a,vdupq_n_s8(0)))
 #ifdef IS_64BIT
 #define NUM_REGS 16
 #else
@@ -1270,25 +1270,18 @@ Interfaces
 */
 static char *loadedFile = NULL;
 
-DLLExport void _CDECL nnue_init(const char* evalFile)
+DLLExport int _CDECL nnue_init(const char* evalFile)
 {
   if (loadedFile && strcmp(evalFile, loadedFile) == 0)
-    return;
+    return 0;
 
-  if (loadedFile)
-    free(loadedFile);
+  // weights are replaced only after the new file has been verified
+  if (!load_eval_file(evalFile))
+    return 1;
 
-  // printf("Loading NNUE : %s\n", evalFile);
-  fflush(stdout);
-  if (load_eval_file(evalFile)) {
-    loadedFile = strdup(evalFile);
-    // printf("NNUE loaded !\n");
-    fflush(stdout);
-    return;
-  }
-
-  printf("NNUE file not found!\n");
-  fflush(stdout);
+  free(loadedFile);
+  loadedFile = strdup(evalFile);
+  return 0;
 }
 
 DLLExport int _CDECL nnue_evaluate(int player, int* pieces, int* squares)

@@ -5,10 +5,10 @@
 #include "nnue_eval.h"
 
 // init NNUE
-void init_nnue(char *filename)
+int init_nnue(const char *filename)
 {
     // call NNUE probe lib function
-    nnue_init(filename);
+    return nnue_init(filename);
 }
 
 // get NNUE score directly

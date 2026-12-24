@@ -34,7 +34,14 @@ def eval_from_comment(comment: str) -> int | None:
     if value.startswith("M"):
         mate = int(value[1:])
         return sign * (100000 - mate)
-    return int(round(float(value) * 100))
+    return sign * int(round(float(value) * 100))
+
+
+def node_comment(node: chess.pgn.GameNode) -> str:
+    # python-chess replaced the comment string with a list of comments
+    if hasattr(node, "comments"):
+        return " ".join(node.comments)
+    return node.comment
 
 
 def key_for(board: chess.Board) -> str:
@@ -62,7 +69,13 @@ def process_game(game: chess.pgn.Game, threshold: int, window: int, seen: set[st
         if not board.is_valid():
             return
         boards.append(board)
-        evals.append(eval_from_comment(node.comment))
+
+        # Cute Chess writes scores from the point of view of the side that moved.
+        # Without a common point of view a steady advantage looks like a swing.
+        score = eval_from_comment(node_comment(node))
+        if score is not None and board.turn == chess.WHITE:
+            score = -score
+        evals.append(score)
 
     for ply in range(1, len(boards)):
         prev_eval = evals[ply - 1]

@@ -67,14 +67,14 @@ typedef struct Position {
 int nnue_evaluate_pos(Position* pos);
 
 /**
-* Load NNUE file
+* Load NNUE file, returns 0 on success (on failure the previous network stays active)
 */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void nnue_init(
+int nnue_init(
   const char * evalFile             /** Path to NNUE file */
 );
 

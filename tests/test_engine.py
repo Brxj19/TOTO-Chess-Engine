@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Automated tests of the TCE engine, run through UCI. Needs only Python 3.
+
+    make test                 build the engine and run everything
+    TCE_ENGINE=path/to/tce python3 tests/test_engine.py Search
+"""
+
+import hashlib
+import json
+import os
+import queue
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ENGINE = str(Path(os.environ.get("TCE_ENGINE", ROOT / "tce")).resolve())
+STARTPOS = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+KIWIPETE = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+TIMEOUT = 60
+# shared CI computers can pause a process for a while
+TIME_ALLOWANCE = 1.0 if os.environ.get("CI") else 0.15
+
+
+class Engine:
+    def __init__(self, cwd=ROOT, command=ENGINE):
+        self.process = subprocess.Popen(
+            [command],
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.lines = queue.Queue()
+        self.log = []
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            self.lines.put(line.rstrip("\n"))
+        self.lines.put(None)
+
+    def send(self, *commands):
+        self.process.stdin.write("".join(command + "\n" for command in commands))
+        self.process.stdin.flush()
+
+    def wait_for(self, prefix, timeout=TIMEOUT):
+        """Return all lines up to the first one starting with prefix."""
+        output = []
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.01, deadline - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"no {prefix!r} within {timeout}s, got {output}")
+            if line is None:
+                raise AssertionError("engine exited:\n" + "\n".join(self.log[-40:]))
+            self.log.append(line)
+            output.append(line)
+            if line.startswith(prefix):
+                return output
+
+    def ask(self, command, prefix, timeout=TIMEOUT):
+        self.send(command)
+        return self.wait_for(prefix, timeout)
+
+    def go(self, arguments, timeout=TIMEOUT):
+        """Search and return (best move, info lines)."""
+        output = self.ask("go " + arguments, "bestmove", timeout)
+        return output[-1].split()[1], [line for line in output if line.startswith("info score")]
+
+    def perft(self, depth):
+        return int(self.ask(f"go perft {depth}", "    Nodes:")[-1].split()[1])
+
+    def sync(self):
+        return self.ask("isready", "readyok")
+
+    def close(self):
+        try:
+            self.send("quit")
+        except (BrokenPipeError, ValueError):
+            pass
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.reader.join(5)
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
+        self.process.stdout.close()
+
+
+class EngineTestCase(unittest.TestCase):
+    def setUp(self):
+        self.engine = Engine()
+        self.addCleanup(self.engine.close)
+
+    def position(self, fen, moves=""):
+        self.engine.send(f"position fen {fen}" + (f" moves {moves}" if moves else ""))
+
+
+class MoveGenerator(EngineTestCase):
+    # published node counts: https://www.chessprogramming.org/Perft_Results
+    POSITIONS = [
+        (STARTPOS, 5, 4865609),
+        (KIWIPETE, 4, 4085603),
+        ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 5, 674624),
+        ("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 4, 422333),
+        ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 4, 2103487),
+        ("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 4, 3894594),
+    ]
+
+    def test_perft(self):
+        for fen, depth, nodes in self.POSITIONS:
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertEqual(self.engine.perft(depth), nodes)
+
+    def test_enpassant_from_fen(self):
+        self.position("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
+        self.assertEqual(self.engine.perft(1), 7)
+        self.position("4k3/8/8/3pP3/8/8/8/4K3 w - - 0 1")
+        self.assertEqual(self.engine.perft(1), 6)
+
+
+class Positions(EngineTestCase):
+    def test_illegal_fens_are_rejected(self):
+        fens = [
+            "8/8/8/8/8/8/8/8 w - - 0 1",
+            "8/8/8/8/8/8/8/8 w",
+            "QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/8/k7/8/7K b - - 0 1",
+            "4k3/8/8/8/8/8/8/4K2P w - - 0 1",
+            "4k3/4R3/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/8/4K3 x - - 0 1",
+            "4k3/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/9/8/8/8/8/8/4K3 w - - 0 1",
+            "garbage",
+            "",
+        ]
+        self.engine.send("position startpos")
+        for fen in fens:
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertTrue(any("invalid FEN" in line for line in self.engine.sync()))
+                # the previous position stays on the board
+                self.assertEqual(self.engine.perft(2), 400)
+
+    def test_short_fen(self):
+        self.position("4k3/8/8/8/8/8/4P3/4K3 w")
+        self.assertEqual(self.engine.perft(1), 6)
+
+    def test_castling_needs_a_rook(self):
+        self.position("4k3/8/8/8/8/8/8/4K3 w KQ - 0 1")
+        self.assertEqual(self.engine.perft(1), 5)
+
+    def test_spaces_and_illegal_moves(self):
+        self.engine.send("position  startpos  moves e2e4  e7e5 ")
+        self.assertEqual(self.engine.perft(1), 29)
+        self.engine.send("position startpos moves e2e4 e7e5 e4e5 a7a6")
+        self.assertTrue(any("illegal move" in line for line in self.engine.sync()))
+        self.assertEqual(self.engine.perft(1), 29)
+        for command in ("position", "position startpos moves e", "position startpos moves "):
+            self.engine.send(command)
+        self.assertEqual(self.engine.perft(1), 20)
+
+    def test_very_long_game(self):
+        moves = " ".join(["g1f3 g8f6 f3g1 f6g8"] * 800)
+        self.engine.send("position startpos moves " + moves)
+        self.assertEqual(self.engine.perft(1), 20)
+        self.assertNotEqual(self.engine.go("depth 4")[0], "(none)")
+
+
+class Search(EngineTestCase):
+    def test_mate_scores(self):
+        cases = [
+            ("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", "mate 1 "),
+            ("k7/8/1K6/8/8/8/8/7R b - - 0 1", "mate -1 "),
+            ("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", "mate 2 "),
+        ]
+        for fen, score in cases:
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertIn(score, self.engine.go("depth 6")[1][-1])
+
+    def test_no_legal_moves(self):
+        for fen in ("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1", "k7/8/1Q6/8/8/8/8/7K b - - 0 1"):
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertEqual(self.engine.go("depth 3")[0], "(none)")
+
+    def test_every_depth_is_searched(self):
+        # scores jump here, so the expected window is missed on some depths
+        self.position("8/8/8/8/8/4k3/8/4K2R w K - 0 1")
+        depths = [int(line.split("depth ")[1].split()[0]) for line in self.engine.go("depth 12")[1]]
+        self.assertEqual(depths, list(range(1, 13)))
+
+    def test_fifty_moves(self):
+        shuffle = " ".join(["a2b2 h8g8 b2a2 g8h8"] * 25)
+        self.position("7k/8/8/8/8/8/R7/K7 w - - 0 1", shuffle)
+        self.assertNotEqual(self.engine.go("depth 4")[0], "(none)")
+        # nothing but a mate or a draw is possible with the counter at 99
+        self.position("7k/8/6K1/8/8/8/8/R7 w - - 99 100")
+        best_move, info = self.engine.go("depth 5")
+        self.assertEqual(best_move, "a1a8")
+        self.assertIn("mate 1 ", info[-1])
+        self.position("7k/8/8/8/8/8/R7/K7 w - - 99 100")
+        self.assertIn("cp 0 ", self.engine.go("depth 5")[1][-1])
+
+    def test_search_reaches_maximum_depth(self):
+        self.position("8/8/8/8/4p3/4P3/4K3/7k w - - 0 1")
+        self.assertNotEqual(self.engine.go("movetime 3000")[0], "(none)")
+        self.engine.sync()
+
+
+class TimeControl(EngineTestCase):
+    def search_time(self, arguments):
+        self.engine.send("position startpos")
+        self.engine.sync()
+        start = time.monotonic()
+        best_move, _ = self.engine.go(arguments)
+        self.assertNotEqual(best_move, "(none)")
+        return time.monotonic() - start
+
+    def test_always_moves_in_time(self):
+        for arguments, limit in [
+            ("wtime 1400 btime 1400", 1.0),
+            ("wtime 100 btime 100", 0.1),
+            ("wtime 1 btime 1", 0.1),
+            ("wtime -20 btime -20", 0.1),
+            ("wtime 400 btime 400 winc 5000 binc 5000", 0.4),
+            ("wtime 1000 btime 1000 movestogo 0", 0.9),
+            ("wtime 500 btime 500 movestogo 1", 0.5),
+            ("movetime 1", 0.1),
+            ("movetime 300", 0.3),
+        ]:
+            with self.subTest(arguments=arguments):
+                self.assertLess(self.search_time(arguments), limit + TIME_ALLOWANCE)
+
+    def test_node_limit(self):
+        self.assertLess(self.search_time("nodes 20000"), 10)
+
+    def test_depth_limits(self):
+        for depth in ("0", "-3", "1"):
+            self.search_time("depth " + depth)
+
+
+class Uci(EngineTestCase):
+    def test_handshake(self):
+        output = self.engine.ask("uci", "uciok")
+        self.assertTrue(any(line.startswith("id name") for line in output))
+        self.engine.sync()
+
+    def test_go_without_position(self):
+        self.assertNotEqual(self.engine.go("depth 3")[0], "(none)")
+
+    def test_isready_does_not_stop_the_search(self):
+        self.engine.send("position startpos", "go infinite")
+        time.sleep(0.3)
+        output = self.engine.ask("isready", "readyok", 5)
+        self.assertFalse(any(line.startswith("bestmove") for line in output))
+        time.sleep(0.3)
+        self.engine.ask("stop", "bestmove", 5)
+
+    def test_infinite_waits_for_stop(self):
+        # mate is found at once, but bestmove may be sent only after "stop"
+        self.position("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
+        self.engine.send("go infinite")
+        with self.assertRaises(AssertionError):
+            self.engine.wait_for("bestmove", 1)
+        self.assertEqual(self.engine.ask("stop", "bestmove", 5)[-1], "bestmove a1a8")
+
+    def test_commands_sent_during_search_are_kept(self):
+        self.engine.send("position startpos", "go movetime 300", "position startpos moves e2e4", "isready")
+        self.engine.wait_for("bestmove", 5)
+        self.engine.wait_for("readyok", 5)
+        moves = self.engine.ask("go perft 1", "    Nodes:")
+        self.assertTrue(any("move: e7e5" in line for line in moves))
+
+    def test_quit_during_search(self):
+        self.engine.send("position startpos", "go infinite")
+        time.sleep(0.3)
+        self.engine.send("quit")
+        self.engine.process.wait(5)
+
+    def test_end_of_input(self):
+        for commands, expected in (("position startpos\ngo infinite\n", "bestmove"),
+                                   ("position startpos\ngo depth 6", "depth 6 "),
+                                   ("", "")):
+            with self.subTest(commands=commands):
+                result = subprocess.run([ENGINE], input=commands, cwd=ROOT, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(expected, result.stdout)
+
+    def test_hash_option(self):
+        for size in (4, 1, 128):
+            self.engine.send(f"setoption name Hash value {size}")
+            self.assertNotEqual(self.engine.go("depth 5")[0], "(none)")
+
+
+# Small random network in the .tcennue format, with a plain Python evaluator to compare with.
+FEATURES, HALF, HIDDEN1, HIDDEN2, TARGET_SCALE = 64 * 12 * 64, 9, 5, 3, 1000.0
+
+
+class TinyNetwork:
+    def __init__(self, seed=1, output_gain=1.0):
+        rng = random.Random(seed)
+        values = lambda count, limit: [rng.randint(-limit, limit) for _ in range(count)]
+        self.scales = {
+            "ft_weight": 1e-3,
+            "hidden1_weight": 1e-3,
+            "hidden1_bias": 1e-6,
+            "hidden2_weight": 1e-3,
+            "hidden2_bias": 1e-6,
+            "output_weight": 1e-3 * output_gain,
+            "output_bias": 1e-6 * output_gain,
+        }
+        self.tensors = [
+            ["ft_weight", "h", [FEATURES, HALF], values(FEATURES * HALF, 100)],
+            ["hidden1_weight", "h", [HIDDEN1, 2 * HALF], values(HIDDEN1 * 2 * HALF, 900)],
+            ["hidden1_bias", "i", [HIDDEN1], [400000] * HIDDEN1],
+            ["hidden2_weight", "h", [HIDDEN2, HIDDEN1], values(HIDDEN2 * HIDDEN1, 900)],
+            ["hidden2_bias", "i", [HIDDEN2], [400000] * HIDDEN2],
+            ["output_weight", "h", [1, HIDDEN2], values(HIDDEN2, 900)],
+            ["output_bias", "i", [1], [50000]],
+        ]
+
+    def write(self, path, corrupt_checksum=False, padding=""):
+        payload, entries = b"", []
+        for name, code, shape, values in self.tensors:
+            data = struct.pack(f"<{len(values)}{code}", *values)
+            entries.append({"name": name, "dtype": {"h": "int16", "i": "int32"}[code],
+                            "shape": shape, "offset": len(payload), "size": len(data)})
+            payload += data
+        metadata = json.dumps({"padding": padding, "tensors": entries,
+                               "weight_scales": self.scales}).encode()
+        body = struct.pack("<8sIIIIIIdIQ", b"TCENNUE\0", 1, FEATURES, HALF, HIDDEN1, HIDDEN2, 1,
+                           TARGET_SCALE, len(entries), len(metadata)) + metadata + payload
+        checksum = hashlib.sha256(body).digest()
+        path.write_bytes(body + (bytes(32) if corrupt_checksum else checksum))
+
+    def evaluate(self, fen):
+        placement, side = fen.split()[:2]
+        pieces = []
+        for rank, row in enumerate(placement.split("/")):
+            file = 0
+            for char in row:
+                if char.isdigit():
+                    file += int(char)
+                else:
+                    pieces.append((char, (7 - rank) * 8 + file))
+                    file += 1
+        data = {name: values for name, _, _, values in self.tensors}
+
+        def accumulator(white):
+            flip = 0 if white else 63
+            king = next(square for char, square in pieces if char == ("K" if white else "k")) ^ flip
+            total = [0] * HALF
+            for char, square in pieces:
+                if char in "Kk":
+                    continue
+                kind = "pnbrq".index(char.lower()) + (0 if char.isupper() == white else 6)
+                feature = (king * 12 + kind) * 64 + (square ^ flip)
+                for i in range(HALF):
+                    total[i] += data["ft_weight"][feature * HALF + i]
+            return [value * self.scales["ft_weight"] for value in total]
+
+        def layer(name, inputs):
+            size = len(inputs)
+            return [bias * self.scales[name + "_bias"]
+                    + sum(data[name + "_weight"][row * size + i] * self.scales[name + "_weight"] * value
+                          for i, value in enumerate(inputs))
+                    for row, bias in enumerate(data[name + "_bias"])]
+
+        clip = lambda values: [min(1.0, max(0.0, value)) for value in values]
+        x = accumulator(side == "w") + accumulator(side != "w")
+        x = clip(layer("hidden2", clip(layer("hidden1", x))))
+        return layer("output", x)[0] * TARGET_SCALE
+
+
+class Networks(EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def load(self, path):
+        self.engine.send(f"setoption name EvalFile value {path}")
+        return "\n".join(self.engine.sync())
+
+    def static_eval(self, fen):
+        self.position(fen)
+        return int(self.engine.ask("eval", "info string eval")[-1].split()[-1])
+
+    def test_stockfish_network_scores(self):
+        # the same on every CPU: SIMD code must agree with the generic one
+        self.engine.send("setoption name EvalBackend value stockfish")
+        for fen, score in STOCKFISH_SCORES:
+            with self.subTest(fen=fen):
+                self.assertEqual(self.static_eval(fen), score)
+
+    def test_own_network_matches_reference(self):
+        for padding in ("", "x", "xx", "xxx"):  # shifts the alignment of the tensors
+            network = TinyNetwork(seed=len(padding))
+            path = self.folder / f"tiny network {len(padding)}.tcennue"
+            network.write(path, padding=padding)
+            self.assertIn("loaded TCE NNUE", self.load(path))
+            scores = set()
+            for fen, _ in STOCKFISH_SCORES:
+                with self.subTest(fen=fen, padding=padding):
+                    score = self.static_eval(fen)
+                    scores.add(score)
+                    self.assertAlmostEqual(score, network.evaluate(fen), delta=1)
+            self.assertGreater(len(scores), 3)
+
+    def test_broken_networks_are_rejected(self):
+        bad = self.folder / "bad.tcennue"
+        TinyNetwork().write(bad, corrupt_checksum=True)
+        self.assertIn("failed to load", self.load(bad))
+        network = TinyNetwork()
+        network.tensors[1][3].pop()  # shorter than its shape
+        network.write(bad)
+        self.assertIn("failed to load", self.load(bad))
+        network = TinyNetwork()
+        network.tensors[1][2] = [HIDDEN1 + 1, 2 * HALF]
+        network.write(bad)
+        self.assertIn("failed to load", self.load(bad))
+        network = TinyNetwork()
+        del network.scales["hidden2_bias"]
+        network.write(bad)
+        self.assertIn("failed to load", self.load(bad))
+        for data in (b"", b"TCENNUE\0", os.urandom(500)):
+            bad.write_bytes(data)
+            self.assertIn("failed to load", self.load(bad))
+        self.engine.send("position startpos")
+        self.assertNotEqual(self.engine.go("depth 3")[0], "(none)")
+
+    def test_huge_network_output_is_not_a_mate(self):
+        path = self.folder / "huge.tcennue"
+        TinyNetwork(output_gain=1e9).write(path)
+        self.load(path)
+        self.engine.send("position startpos")
+        for line in self.engine.go("depth 3")[1]:
+            self.assertNotIn("mate", line)
+
+    def test_missing_network_keeps_the_old_one(self):
+        self.engine.send("setoption name EvalBackend value stockfish")
+        score = self.static_eval(KIWIPETE)
+        for name in ("missing.nnue", "missing2.nnue"):
+            self.assertIn("failed to load", self.load(self.folder / name))
+        self.assertEqual(self.static_eval(KIWIPETE), score)
+
+    def test_switching_backends(self):
+        self.engine.send("setoption name EvalBackend value stockfish")
+        stockfish = self.static_eval(KIWIPETE)
+        path = self.folder / "tiny.tcennue"
+        TinyNetwork().write(path)
+        self.load(path)
+        self.assertEqual(self.static_eval(KIWIPETE), stockfish)
+        self.engine.send("setoption name EvalBackend value tce")
+        self.assertNotEqual(self.static_eval(KIWIPETE), stockfish)
+        self.engine.send("setoption name EvalBackend value stockfish")
+        self.assertEqual(self.static_eval(KIWIPETE), stockfish)
+
+    def test_started_from_another_folder(self):
+        self.engine.send("setoption name EvalBackend value stockfish")
+        expected = self.static_eval(KIWIPETE)
+        self.engine.close()
+        self.engine = Engine(cwd=self.folder)
+        self.addCleanup(self.engine.close)
+        self.engine.send("setoption name EvalBackend value stockfish")
+        self.assertEqual(self.static_eval(KIWIPETE), expected)
+
+
+# Scores of the generic (not SIMD) evaluation with nn-eba324f53044.nnue.
+STOCKFISH_SCORES = [
+    (STARTPOS, 45),
+    (KIWIPETE, -247),
+    ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", -51),
+    ("r3k2r/pp1n1pp1/1qp1p3/3pP2p/3P2b1/1PP1nN2/P2NBPPP/R2Q1RK1 w kq - 0 11", -127),
+    ("8/3r1k2/R7/pP1P4/P2R1P2/3KP2r/8/8 w - - 0 65", 2835),
+    ("8/5pk1/6p1/3p4/3P1P2/6P1/5K2/8 b - - 0 42", -64),
+    ("4k3/8/8/3K4/8/8/3Q4/8 w - - 0 1", 1878),
+]
+
+
+if __name__ == "__main__":
+    if not Path(ENGINE).exists():
+        sys.exit(f"{ENGINE} not found, run 'make' first")
+    unittest.main(verbosity=2)
