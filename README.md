@@ -19,6 +19,7 @@ TOTO
 ├── cli                       #"toto": the full screen app and the commands for people
 ├── tce_nnue                  #TCE-owned nnue evaluation
 ├── tools/nnue_train          #TCE-owned nnue training tools
+├── tools/pieces              #draws the pictures of the chess pieces
 ├── tests                     #automated tests
 └── README.md                 # Documentation for the project
 ```
@@ -59,7 +60,8 @@ The build makes two programs: `toto` is for people, `tce` is the engine that `to
 - `v` reviews the whole game and marks the mistakes, `h` gives a hint, `u` takes a move back.
 - `s` and `o` save and open PGN files. `./toto game.pgn` opens one directly.
 - `Ctrl+P` finds every command, `?` lists the keys, `t` changes the colors.
-- Large pieces need a window of about 93 x 30 characters or more; `b` switches to small ones.
+- Pieces are smooth pictures in iTerm2, Ghostty, kitty and WezTerm, and characters in other terminals, such as Apple's
+  Terminal, which can't show images. The board grows with the window. `b` switches between the two.
 
 The same things work as plain commands:
 

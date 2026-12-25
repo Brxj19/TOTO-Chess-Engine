@@ -1,5 +1,7 @@
 #include "terminal.hpp"
 
+#include "images.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
@@ -166,9 +168,91 @@ void Screen::outline(Area area, Color color)
     write(area.right() - 1, area.bottom() - 1, "╯", color);
 }
 
+void Screen::place_piece(Area area, char piece, Color back) { pieces_.push_back({area, piece, back}); }
+
+void Screen::remove_pieces(Area area)
+{
+    auto touches = [&](const Piece &piece) {
+        return piece.area.x < area.right() && area.x < piece.area.right() && piece.area.y < area.bottom() && area.y < piece.area.bottom();
+    };
+    pieces_.erase(std::remove_if(pieces_.begin(), pieces_.end(), touches), pieces_.end());
+}
+
+void Screen::set_images(Images images, double cell_shape)
+{
+    images_ = images;
+    cell_shape_ = cell_shape;
+}
+
+void Screen::show_kitty_pieces(std::string &out)
+{
+    // squares are filled as text, so only the piece and its place matter here
+    auto same = [](const Piece &a, const Piece &b) { return a == Piece{b.area, b.piece, a.back}; };
+    auto in = [&](const std::vector<Piece> &list, const Piece &piece) {
+        return std::any_of(list.begin(), list.end(), [&](const Piece &other) { return same(piece, other); });
+    };
+    // each place on the screen is known to the terminal by its number
+    auto name = [&](const Piece &piece) {
+        return "i=" + std::to_string(static_cast<unsigned char>(piece.piece)) + ",p=" + std::to_string(piece.area.y * width_ + piece.area.x + 1);
+    };
+
+    double shape = pieces_.empty() ? sent_shape_ : pieces_[0].area.w * cell_shape_ / pieces_[0].area.h;
+    if (shape != sent_shape_)
+    {
+        out += "\x1b_Ga=d,d=A,q=2\x1b\\"; // forget all images
+        shown_pieces_.clear();
+        sent_.clear();
+        sent_shape_ = shape;
+    }
+    for (const Piece &piece : shown_pieces_)
+        if (!in(pieces_, piece)) out += "\x1b_Ga=d,d=i," + name(piece) + ",q=2\x1b\\";
+    for (const Piece &piece : pieces_)
+    {
+        if (in(shown_pieces_, piece)) continue;
+        if (sent_.find(piece.piece) == std::string::npos)
+        {
+            sent_ += piece.piece;
+            std::string data = base64(piece_png(piece.piece, shape, nullptr));
+            const size_t part = 4096;
+            for (size_t at = 0; at < data.size(); at += part)
+            {
+                out += "\x1b_G";
+                if (at == 0) out += "a=t,f=100,q=2,i=" + std::to_string(static_cast<unsigned char>(piece.piece)) + ",";
+                out += at + part < data.size() ? "m=1;" : "m=0;";
+                out += data.substr(at, part) + "\x1b\\";
+            }
+        }
+        char place[96];
+        std::snprintf(place, sizeof(place), "\x1b[%d;%dH\x1b_Ga=p,c=%d,r=%d,C=1,z=-1,q=2,", piece.area.y + 1, piece.area.x + 1, piece.area.w, piece.area.h);
+        out += place + name(piece) + "\x1b\\";
+    }
+}
+
+void Screen::show_iterm_pieces(std::string &out)
+{
+    for (const Piece &piece : pieces_)
+    {
+        if (std::find(shown_pieces_.begin(), shown_pieces_.end(), piece) != shown_pieces_.end()) continue;
+        std::string png = piece_png(piece.piece, piece.area.w * cell_shape_ / piece.area.h, &piece.back);
+        char start[160];
+        std::snprintf(start, sizeof(start), "\x1b[%d;%dH\x1b]1337;File=inline=1;size=%zu;width=%d;height=%d;preserveAspectRatio=0;doNotMoveCursor=1:",
+                      piece.area.y + 1, piece.area.x + 1, png.size(), piece.area.w, piece.area.h);
+        out += start + base64(png) + "\a";
+    }
+}
+
 void Screen::show(int fd, bool true_color)
 {
     bool everything = shown_.size() != cells_.size();
+    if (everything) shown_pieces_.clear();
+    if (images_ == Images::none) pieces_.clear();
+
+    // in iTerm2 images replace the characters, so those are neither written nor there afterwards
+    std::vector<bool> covered(cells_.size(), false);
+    if (images_ == Images::iterm)
+        for (const Piece &piece : pieces_)
+            for (int y = piece.area.y; y < std::min(height_, piece.area.bottom()); y++)
+                for (int x = piece.area.x; x < std::min(width_, piece.area.right()); x++) covered[static_cast<size_t>(y * width_ + x)] = true;
     std::string out = "\x1b[?2026h"; // terminals that know this draw the frame in one go
     char code[48];
     auto set_color = [&](int target, Color color) {
@@ -176,6 +260,8 @@ void Screen::show(int fd, bool true_color)
         else std::snprintf(code, sizeof(code), "\x1b[%d;5;%dm", target, color_256(color));
         out += code;
     };
+
+    if (everything && images_ == Images::kitty) out += "\x1b_Ga=d,d=a,q=2\x1b\\"; // take all images off the screen
 
     const Cell *style = nullptr;
     for (int y = 0; y < height_; y++)
@@ -185,7 +271,7 @@ void Screen::show(int fd, bool true_color)
         {
             size_t index = static_cast<size_t>(y * width_ + x);
             const Cell &cell = cells_[index];
-            if (!everything && cell == shown_[index]) continue;
+            if (covered[index] || (!everything && cell == shown_[index])) continue;
             if (cursor != x)
             {
                 std::snprintf(code, sizeof(code), "\x1b[%d;%dH", y + 1, x + 1);
@@ -202,8 +288,13 @@ void Screen::show(int fd, bool true_color)
             cursor = cell.glyph < 0x2000 ? x + 1 : -1;
         }
     }
+    if (images_ == Images::kitty) show_kitty_pieces(out);
+    if (images_ == Images::iterm) show_iterm_pieces(out);
     out += "\x1b[?2026l";
     shown_ = cells_;
+    shown_pieces_ = pieces_;
+    for (size_t i = 0; i < covered.size(); i++)
+        if (covered[i]) shown_[i].glyph = 0; // no real character, so it is written again once the image is gone
     write_all(fd, out);
 }
 
@@ -257,6 +348,19 @@ size_t KeyReader::sequence(size_t at, std::vector<Event> &events)
         if (left < 3) return 0;
         if (uint32_t code = letter_key(pending_[at + 2])) send(code);
         return 3;
+    }
+    if (pending_[at + 1] == '_')
+    {
+        // the answer to our question about images
+        size_t end = pending_.find("\x1b\\", at);
+        if (end == std::string::npos) return 0;
+        if (pending_.compare(at, end - at, "\x1b_Gi=31;OK") == 0)
+        {
+            Event event;
+            event.kind = Event::kitty_images;
+            events.push_back(event);
+        }
+        return end + 2 - at;
     }
     if (pending_[at + 1] != '[')
     {
@@ -362,6 +466,18 @@ Terminal::Terminal()
     // Apple's Terminal shows wrong colors for 24 bit codes before macOS 26
     true_color_ = promised || !program || std::strcmp(program, "Apple_Terminal") != 0;
 
+    // TOTO_IMAGES=kitty, iterm or off overrides what we find out
+    const char *chosen = std::getenv("TOTO_IMAGES"), *local = std::getenv("LC_TERMINAL");
+    std::string wanted = chosen ? chosen : "", name = program ? program : "";
+    bool ask = false;
+    if (wanted == "kitty") images_ = Images::kitty;
+    else if (wanted == "iterm") images_ = Images::iterm;
+    else if (wanted.empty() && !std::getenv("TMUX")) // tmux passes no images on
+    {
+        if (name == "iTerm.app" || name == "WezTerm" || (local && !std::strcmp(local, "iTerm2"))) images_ = Images::iterm;
+        else ask = name != "Apple_Terminal"; // which has no images and would print the question
+    }
+
     if (pipe(signal_pipe) == 0)
         for (int fd : signal_pipe)
         {
@@ -383,20 +499,25 @@ Terminal::Terminal()
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
     // second screen, no cursor, mouse with movement, exact mouse positions, marked pastes
     write_all(STDOUT_FILENO, "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h");
+    if (ask) write_all(STDOUT_FILENO, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
 }
 
 Terminal::~Terminal()
 {
+    if (images_ == Images::kitty) write_all(STDOUT_FILENO, "\x1b_Ga=d,d=A,q=2\x1b\\");
     write_all(STDOUT_FILENO, "\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[0m\x1b[?25h\x1b[?1049l");
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_);
 }
 
-void Terminal::size(int *width, int *height) const
+void Terminal::size(int *width, int *height, double *cell_shape) const
 {
     winsize window = {};
     bool known = ioctl(STDOUT_FILENO, TIOCGWINSZ, &window) == 0 && window.ws_col && window.ws_row;
     *width = known ? window.ws_col : 80;
     *height = known ? window.ws_row : 24;
+    // most fonts are about twice as high as wide
+    bool measured = known && window.ws_xpixel && window.ws_ypixel;
+    *cell_shape = measured ? static_cast<double>(window.ws_xpixel) / window.ws_col / (static_cast<double>(window.ws_ypixel) / window.ws_row) : 0.5;
 }
 
 std::vector<Event> Terminal::wait(int timeout_ms, int extra_fd, bool *extra_ready)
@@ -431,6 +552,8 @@ std::vector<Event> Terminal::wait(int timeout_ms, int extra_fd, bool *extra_read
         }
     }
     else if (half_key) reader_.give_up_waiting(events);
+    for (const Event &event : events)
+        if (event.kind == Event::kitty_images && images_ == Images::none) images_ = Images::kitty;
     *extra_ready = ready[2].revents != 0;
     return events;
 }

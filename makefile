@@ -36,7 +36,7 @@ TARGET = tce
 
 # "toto", the program for people: play and analyse in the terminal
 CLI = toto
-CLI_OBJ = cli/main.o cli/commands.o cli/chess.o cli/engine.o cli/terminal.o cli/tui.o
+CLI_OBJ = cli/main.o cli/commands.o cli/chess.o cli/engine.o cli/images.o cli/terminal.o cli/tui.o
 TCENNUE_CHECKER = tools/nnue_train/check_tcennue_loader
 TCENNUE_INFER_CHECKER = tools/nnue_train/check_tcennue_inference
 FILE ?= data/nnue_runs/baseline/tce_baseline.tcennue

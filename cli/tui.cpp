@@ -2,7 +2,6 @@
 
 #include "commands.hpp"
 #include "engine.hpp"
-#include "pictures.hpp"
 #include "terminal.hpp"
 
 #include <algorithm>
@@ -133,7 +132,6 @@ private:
     void draw_bottom();
     static Area square_size(int width, int height);
     void draw_board(Area area);
-    void draw_picture(Area square, char piece, Color color);
     void draw_player(int x, int y, int width, bool white);
     void draw_moves(Area area);
     void draw_engine(Area area);
@@ -161,8 +159,8 @@ private:
     size_t level_ = default_level;
     bool flipped_ = false;
     bool sidebar_ = true;
-    bool large_pieces_ = true;
-    bool large_picture_fits_ = true; // squares are high enough for pictures
+    bool pictures_ = true;             // wanted, if the terminal can show them
+    bool pictures_possible_ = false;
     int cursor_ = chess::make_square(4, 1);
     bool cursor_shown_ = false;
     int selected_ = -1;
@@ -548,9 +546,9 @@ void App::make_commands()
         theme_ = (theme_ + 1) % (sizeof(themes) / sizeof(themes[0]));
         say(std::string("Theme: ") + theme().name);
     });
-    add("Large or small pieces", "b", {'b'}, [this] {
-        large_pieces_ = !large_pieces_;
-        say(!large_pieces_ ? "Small pieces" : large_picture_fits_ ? "Large pieces" : "Large pieces need a larger window, or a smaller font.");
+    add("Pieces as pictures or characters", "b", {'b'}, [this] {
+        if (!pictures_possible_) return say("This terminal can't show pictures. iTerm2, Ghostty, kitty and WezTerm can.", false, 8);
+        pictures_ = !pictures_;
     });
     add("Show or hide the sidebar", "Ctrl+B", {'b'}, [this] { sidebar_ = !sidebar_; }, nullptr, true);
     add("All commands", "Ctrl+P", {'p'}, [this] {
@@ -700,7 +698,9 @@ void App::handle(const Event &event)
     switch (event.kind)
     {
         case Event::hang_up: running_ = false; break;
-        case Event::resize: break; // draw() asks for the size every time
+        case Event::resize:       // run() asks for the size every time
+        case Event::kitty_images: // and for images
+            break;
         case Event::paste:
             if (popup_ == Popup::input || popup_ == Popup::palette)
             {
@@ -991,23 +991,6 @@ void App::draw_player(int x, int y, int width, bool white)
     screen_.write(at, y, extra, theme().faint, false, x + width - at);
 }
 
-void App::draw_picture(Area square, char piece, Color color)
-{
-    // which of the four quarters are filled: 1 top left, 2 top right, 4 bottom left, 8 bottom right
-    static const char *const quarters[] = {"", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟"};
-    const Picture *picture = square.h == 3 ? pictures_3 : square.h == 4 ? pictures_4 : pictures_5;
-    while (picture->piece != std::tolower(static_cast<unsigned char>(piece))) picture++;
-    for (int y = 0; y < square.h; y++)
-        for (int x = 0; x < square.w; x++)
-        {
-            const char *top = picture->dots[y * 2] + x * 2, *bottom = picture->dots[y * 2 + 1] + x * 2;
-            int filled = (top[0] == '#') + (top[1] == '#') * 2 + (bottom[0] == '#') * 4 + (bottom[1] == '#') * 8;
-            // a colored cell instead of "█" leaves no thin lines between rows in any font
-            if (filled == 15) screen_.fill({square.x + x, square.y + y, 1, 1}, color);
-            else if (filled) screen_.write(square.x + x, square.y + y, quarters[filled], color);
-        }
-}
-
 // Squares as large as the space allows, about as high as wide
 Area App::square_size(int width, int height)
 {
@@ -1021,7 +1004,6 @@ void App::draw_board(Area area)
 {
     const chess::Position &position = state_.game.at(state_.view);
     Area size = square_size(area.w, area.h);
-    large_picture_fits_ = size.h >= 3;
     int width = size.w * 8, height = size.h * 8;
     int left = area.x + (area.w - width - 5) / 2 + 5, top = area.y + (area.h - height - 4) / 2 + 2;
 
@@ -1075,7 +1057,13 @@ void App::draw_board(Area area)
 
             int middle_x = cell.x + (size.w - 1) / 2, middle_y = cell.y + (size.h - 1) / 2;
             Color ink = is_white(piece) ? theme().white_piece : theme().black_piece;
-            if (piece && large_pieces_ && large_picture_fits_) draw_picture(cell, piece, ink);
+            if (piece && pictures_ && pictures_possible_ && size.h >= 2)
+            {
+                // an image may hide the frame of the cursor, so the square shows it as well
+                if (cursor_shown_ && square == cursor_) back = mix(back, theme().on_accent, 0.35);
+                screen_.fill(cell, back);
+                screen_.place_piece(cell, piece, back);
+            }
             else if (piece) screen_.write(middle_x, middle_y, solid(piece), ink, true);
             else if (target) screen_.write(middle_x, middle_y, "●", mix(back, theme().black_piece, 0.6));
 
@@ -1227,6 +1215,7 @@ Area App::popup_frame(int width, int height, const std::string &title)
     width = std::min(width, screen_.width());
     height = std::min(height, screen_.height());
     Area area = {(screen_.width() - width) / 2, std::max(0, (screen_.height() - height) / 3), width, height};
+    screen_.remove_pieces(area);
     screen_.fill(area, theme().popup);
     screen_.outline(area, theme().accent);
     screen_.write(area.x + 2, area.y, " " + title + " ", theme().accent, true);
@@ -1353,6 +1342,7 @@ void App::draw_message()
 void App::draw()
 {
     buttons_.clear();
+    screen_.start_frame();
     int width = screen_.width(), height = screen_.height();
     screen_.fill({0, 0, width, height}, theme().stage);
     if (width < 40 || height < 15)
@@ -1405,7 +1395,10 @@ int App::run()
     {
         direct_engine();
         int width, height;
-        terminal.size(&width, &height);
+        double cell_shape;
+        terminal.size(&width, &height, &cell_shape);
+        pictures_possible_ = terminal.images() != Images::none;
+        screen_.set_images(terminal.images(), cell_shape);
         if (width != screen_.width() || height != screen_.height()) screen_.resize(width, height);
         draw();
         screen_.show(STDOUT_FILENO, terminal.true_color());

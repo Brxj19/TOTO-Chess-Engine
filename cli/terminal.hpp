@@ -28,6 +28,14 @@ struct Area
     bool has(int px, int py) const { return px >= x && px < right() && py >= y && py < bottom(); }
 };
 
+// How the terminal shows images, if it can
+enum class Images
+{
+    none,
+    kitty, // kitty, Ghostty and others: images are sent once and then placed above the text
+    iterm, // iTerm2 and WezTerm: an image takes the place of the characters under it
+};
+
 // A grid of characters. Every character used by the app is one column wide;
 // anything else, for example in a player's name, is shown as "?".
 class Screen
@@ -41,6 +49,15 @@ public:
     void tint(Area area, Color color, double amount); // blends what is there already
     void write(int x, int y, const std::string &text, Color fore, bool bold = false, int max_width = 10000);
     void outline(Area area, Color color); // rounded frame
+
+    // Puts the picture of a chess piece on top of the characters in this area.
+    // Pictures last for one frame, like everything else that is drawn.
+    void place_piece(Area area, char piece, Color back);
+    void remove_pieces(Area area); // those that touch the area
+    void start_frame() { pieces_.clear(); }
+
+    // Which kind of images to use, and width / height of one character
+    void set_images(Images images, double cell_shape);
 
     // Sends only what changed since the last call
     void show(int fd, bool true_color);
@@ -59,8 +76,27 @@ private:
             return glyph == other.glyph && fore == other.fore && back == other.back && bold == other.bold;
         }
     };
+    struct Piece
+    {
+        Area area;
+        char piece;
+        Color back;
+        bool operator==(const Piece &other) const
+        {
+            return area.x == other.area.x && area.y == other.area.y && area.w == other.area.w && area.h == other.area.h &&
+                   piece == other.piece && back == other.back;
+        }
+    };
+    void show_kitty_pieces(std::string &out);
+    void show_iterm_pieces(std::string &out);
+
     int width_ = 0, height_ = 0;
     std::vector<Cell> cells_, shown_;
+    Images images_ = Images::none;
+    double cell_shape_ = 0.5;
+    std::vector<Piece> pieces_, shown_pieces_;
+    std::string sent_; // pieces whose image the terminal already has
+    double sent_shape_ = 0;
 };
 
 enum Key : uint32_t
@@ -84,7 +120,7 @@ enum Key : uint32_t
 
 struct Event
 {
-    enum Kind { key, paste, click, move, wheel, resize, hang_up } kind = key;
+    enum Kind { key, paste, click, move, wheel, resize, hang_up, kitty_images } kind = key;
     uint32_t code = key_none; // for keys: a Key or a character
     bool ctrl = false;
     int x = 0, y = 0;         // for the mouse
@@ -117,7 +153,8 @@ public:
     Terminal &operator=(const Terminal &) = delete;
 
     bool true_color() const { return true_color_; }
-    void size(int *width, int *height) const;
+    Images images() const { return images_; }
+    void size(int *width, int *height, double *cell_shape) const;
 
     // Waits for keys, the mouse, a signal or data on extra_fd (then *extra_ready is set).
     // A negative timeout waits forever.
@@ -127,4 +164,5 @@ private:
     termios saved_{};
     KeyReader reader_;
     bool true_color_ = true;
+    Images images_ = Images::none;
 };

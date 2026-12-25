@@ -5,6 +5,7 @@
     python3 tests/test_toto.py FullScreen  one group
 """
 
+import base64
 import fcntl
 import os
 import pty
@@ -17,6 +18,7 @@ import tempfile
 import termios
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -154,10 +156,10 @@ class Window:
         self.style = {"fore": None, "back": None, "bold": False}
         self.unread = b""
         self.everything = b""
-        self.exit_code = None
+        self.images = []
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            environment = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", **environment}
+            environment = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "TOTO_IMAGES": "off", **environment}
             time.sleep(0.1)  # until the size below is set
             os.execve(TOTO, [TOTO, *arguments], environment)
         self.resize(width, height)
@@ -185,6 +187,11 @@ class Window:
 
     def interpret(self):
         token = re.compile(rb"\x1b\[([?0-9;]*)([a-zA-Z])|([\x00-\x1a\x1c-\x7f]|[\xc0-\xff][\x80-\xbf]+)")
+        # images: what the app sends for them ends with ESC \ or BEL
+        parts = re.split(rb"(\x1b_G.*?\x1b\\|\x1b\]1337;.*?\x07)", self.unread, flags=re.S)
+        if len(parts) > 1:
+            self.images += parts[1::2]
+            self.unread = b"".join(parts[0::2])
         at = 0
         while match := token.match(self.unread, at):
             # the last character may still miss some bytes
@@ -277,7 +284,6 @@ class FullScreen(unittest.TestCase):
         window = Window(*arguments, **options)
         self.addCleanup(window.close)
         window.wait("ENGINE")
-        window.type("b")  # small pieces are single characters, which the tests can read
         return window
 
     def start_game(self, window, side=0, level=0):
@@ -414,24 +420,81 @@ class FullScreen(unittest.TestCase):
         window.wait("Catppuccin Mocha")
         self.assertNotEqual(window.grid[0, 5][1]["back"], before)
 
-    def test_large_pieces(self):
-        # squares of 3, 4 and 5 rows have pictures, smaller ones have characters
-        for width, height, rows in [(100, 32, 3), (120, 40, 4), (150, 40, 4), (160, 48, 5), (80, 24, 2)]:
-            with self.subTest(rows=rows):
+    def check_png(self, data, transparent):
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        chunks, at = {}, 8
+        while at < len(data):
+            length = int.from_bytes(data[at : at + 4], "big")
+            kind, content = data[at + 4 : at + 8], data[at + 8 : at + 8 + length]
+            self.assertEqual(zlib.crc32(kind + content), int.from_bytes(data[at + 8 + length : at + 12 + length], "big"))
+            chunks[kind] = content
+            at += length + 12
+        width, height = struct.unpack(">II", chunks[b"IHDR"][:8])
+        self.assertEqual(len(zlib.decompress(chunks[b"IDAT"])), (width + 1) * height)
+        self.assertEqual(b"tRNS" in chunks, transparent)
+
+    def test_piece_images_for_kitty(self):
+        window = self.open(TOTO_IMAGES="kitty")
+        window.wait(lambda: sum(b"a=p" in image for image in window.images) == 32)
+        # each of the 12 pieces is sent once, in parts of at most 4096 characters
+        starts = [i for i, image in enumerate(window.images) if b"a=t" in image]
+        self.assertEqual(len(starts), 12)
+        data = b""
+        for image in window.images[starts[0] :]:
+            control, part = image[3:-2].split(b";")
+            self.assertLessEqual(len(part), 4096)
+            data += part
+            if b"m=0" in control:
+                break
+        self.check_png(base64.b64decode(data), transparent=True)
+        self.assertEqual(window.piece("e2"), " ")
+
+        # a move takes one image away and puts one down
+        window.images.clear()
+        window.type("2", "m", "e4", "\r")
+        window.wait("1/1")
+        self.assertTrue(any(b"a=d,d=i,i=80," in image for image in window.images))  # 80 is "P"
+        self.assertFalse(any(b"a=t" in image for image in window.images))
+        # "b" shows characters instead
+        window.type("b")
+        window.wait(lambda: window.piece("e4") == "♟")
+        window.type("q", "q")
+        self.assertEqual(window.wait_for_end(), 0)
+        self.assertIn(b"a=d,d=A", window.images[-1])
+
+    def test_piece_images_for_iterm(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="iTerm.app")
+        window.wait(lambda: len(window.images) == 32)
+        control, data = window.images[0][:-1].split(b":")
+        self.assertIn(b"width=7;height=3;", control)
+        data = base64.b64decode(data)
+        self.assertIn(b"size=%d;" % len(data), control)
+        self.check_png(data, transparent=False)
+        # images replace characters, so the squares are written again without them
+        window.type("b")
+        window.wait(lambda: window.piece("e1") == "♚")
+
+    def test_asks_the_terminal_for_images(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="ghostty", LC_TERMINAL="", TMUX_PANE="")
+        if "TMUX" in os.environ:
+            self.skipTest("tmux passes no images on")
+        self.assertIn(b"a=q", window.images[0])
+        self.assertEqual(window.piece("e1"), "♚")
+        window.type("\x1b_Gi=31;OK\x1b\\")
+        window.wait(lambda: sum(b"a=p" in image for image in window.images) == 32)
+
+    def test_no_images_in_apple_terminal(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="Apple_Terminal", LC_TERMINAL="")
+        window.type("b")
+        window.wait("This terminal can't show pictures")
+        self.assertEqual(window.images, [])
+        self.assertEqual(window.piece("e1"), "♚")
+
+    def test_board_grows_with_the_window(self):
+        for width, height, rows in [(80, 24, 2), (100, 32, 3), (120, 40, 4), (150, 40, 4), (160, 48, 5)]:
+            with self.subTest(width=width):
                 window = self.open(width=width, height=height)
-                window.wait("Small pieces")
                 self.assertEqual(window.square("e1")[1] - window.square("e2")[1], rows)
-                self.assertEqual(window.piece("e1"), "♚")
-                window.type("b")
-                if rows == 2:
-                    window.wait("need a larger window")
-                    self.assertEqual(window.piece("e1"), "♚")
-                    continue
-                window.wait("Large pieces")
-                # the middle of the pawn is filled with its color, an empty square is not
-                self.assertNotEqual(window.piece("e2"), "♟")
-                self.assertEqual({window.grid[window.square(name)][1]["back"][1:] for name in ("a1", "h1")}, {("255", "255", "255")})
-                self.assertNotEqual(window.grid[window.square("e4")][1]["back"][1:], ("255", "255", "255"))
 
     def test_pasted_text_is_no_shortcut(self):
         window = self.open()
