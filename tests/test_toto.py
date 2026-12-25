@@ -244,7 +244,9 @@ class Window:
         files = "h g f e d c b a" if flipped else "a b c d e f g h"
         y, line = next((y, line) for y, line in enumerate(lines) if " ".join(line[30:].split()).endswith(files))
         x = line.index(name[0], line.index(files[0] + " ", 30))
-        ranks = {lines[row][line.index(files[0] + " ", 30) - 5: line.index(files[0] + " ", 30)].strip(): row for row in range(y)}
+        start = line.index(files[0] + " ", 30)
+        labels = [(re.search(r"[1-8]", lines[row][start - 8 : start]), row) for row in range(y)]
+        ranks = {found.group(): row for found, row in labels if found}
         return x, ranks[name[1]]
 
     def click_square(self, name, flipped=False):
@@ -275,6 +277,7 @@ class FullScreen(unittest.TestCase):
         window = Window(*arguments, **options)
         self.addCleanup(window.close)
         window.wait("ENGINE")
+        window.type("b")  # small pieces are single characters, which the tests can read
         return window
 
     def start_game(self, window, side=0, level=0):
@@ -410,6 +413,25 @@ class FullScreen(unittest.TestCase):
         window.type("t")
         window.wait("Catppuccin Mocha")
         self.assertNotEqual(window.grid[0, 5][1]["back"], before)
+
+    def test_large_pieces(self):
+        # squares of 3, 4 and 5 rows have pictures, smaller ones have characters
+        for width, height, rows in [(100, 32, 3), (120, 40, 4), (150, 40, 4), (160, 48, 5), (80, 24, 2)]:
+            with self.subTest(rows=rows):
+                window = self.open(width=width, height=height)
+                window.wait("Small pieces")
+                self.assertEqual(window.square("e1")[1] - window.square("e2")[1], rows)
+                self.assertEqual(window.piece("e1"), "♚")
+                window.type("b")
+                if rows == 2:
+                    window.wait("need a larger window")
+                    self.assertEqual(window.piece("e1"), "♚")
+                    continue
+                window.wait("Large pieces")
+                # the middle of the pawn is filled with its color, an empty square is not
+                self.assertNotEqual(window.piece("e2"), "♟")
+                self.assertEqual({window.grid[window.square(name)][1]["back"][1:] for name in ("a1", "h1")}, {("255", "255", "255")})
+                self.assertNotEqual(window.grid[window.square("e4")][1]["back"][1:], ("255", "255", "255"))
 
     def test_pasted_text_is_no_shortcut(self):
         window = self.open()

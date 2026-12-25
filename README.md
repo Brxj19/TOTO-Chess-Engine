@@ -59,6 +59,7 @@ The build makes two programs: `toto` is for people, `tce` is the engine that `to
 - `v` reviews the whole game and marks the mistakes, `h` gives a hint, `u` takes a move back.
 - `s` and `o` save and open PGN files. `./toto game.pgn` opens one directly.
 - `Ctrl+P` finds every command, `?` lists the keys, `t` changes the colors.
+- Large pieces need a window of about 93 x 30 characters or more; `b` switches to small ones.
 
 The same things work as plain commands:
 

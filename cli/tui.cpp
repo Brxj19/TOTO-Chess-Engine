@@ -2,6 +2,7 @@
 
 #include "commands.hpp"
 #include "engine.hpp"
+#include "pictures.hpp"
 #include "terminal.hpp"
 
 #include <algorithm>
@@ -130,7 +131,9 @@ private:
     void draw();
     void draw_top();
     void draw_bottom();
+    static Area square_size(int width, int height);
     void draw_board(Area area);
+    void draw_picture(Area square, char piece, Color color);
     void draw_player(int x, int y, int width, bool white);
     void draw_moves(Area area);
     void draw_engine(Area area);
@@ -158,6 +161,8 @@ private:
     size_t level_ = default_level;
     bool flipped_ = false;
     bool sidebar_ = true;
+    bool large_pieces_ = true;
+    bool large_picture_fits_ = true; // squares are high enough for pictures
     int cursor_ = chess::make_square(4, 1);
     bool cursor_shown_ = false;
     int selected_ = -1;
@@ -542,6 +547,10 @@ void App::make_commands()
     add("Next color theme", "t", {'t'}, [this] {
         theme_ = (theme_ + 1) % (sizeof(themes) / sizeof(themes[0]));
         say(std::string("Theme: ") + theme().name);
+    });
+    add("Large or small pieces", "b", {'b'}, [this] {
+        large_pieces_ = !large_pieces_;
+        say(!large_pieces_ ? "Small pieces" : large_picture_fits_ ? "Large pieces" : "Large pieces need a larger window, or a smaller font.");
     });
     add("Show or hide the sidebar", "Ctrl+B", {'b'}, [this] { sidebar_ = !sidebar_; }, nullptr, true);
     add("All commands", "Ctrl+P", {'p'}, [this] {
@@ -982,18 +991,37 @@ void App::draw_player(int x, int y, int width, bool white)
     screen_.write(at, y, extra, theme().faint, false, x + width - at);
 }
 
+void App::draw_picture(Area square, char piece, Color color)
+{
+    // which of the four quarters are filled: 1 top left, 2 top right, 4 bottom left, 8 bottom right
+    static const char *const quarters[] = {"", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟"};
+    const Picture *picture = square.h == 3 ? pictures_3 : square.h == 4 ? pictures_4 : pictures_5;
+    while (picture->piece != std::tolower(static_cast<unsigned char>(piece))) picture++;
+    for (int y = 0; y < square.h; y++)
+        for (int x = 0; x < square.w; x++)
+        {
+            const char *top = picture->dots[y * 2] + x * 2, *bottom = picture->dots[y * 2 + 1] + x * 2;
+            int filled = (top[0] == '#') + (top[1] == '#') * 2 + (bottom[0] == '#') * 4 + (bottom[1] == '#') * 8;
+            // a colored cell instead of "█" leaves no thin lines between rows in any font
+            if (filled == 15) screen_.fill({square.x + x, square.y + y, 1, 1}, color);
+            else if (filled) screen_.write(square.x + x, square.y + y, quarters[filled], color);
+        }
+}
+
+// Squares as large as the space allows, about as high as wide
+Area App::square_size(int width, int height)
+{
+    static const Area sizes[] = {{0, 0, 11, 5}, {0, 0, 9, 4}, {0, 0, 7, 3}, {0, 0, 4, 2}, {0, 0, 3, 1}};
+    for (const Area &size : sizes)
+        if (size.w * 8 + 7 <= width && size.h * 8 + 4 <= height) return size;
+    return sizes[4];
+}
+
 void App::draw_board(Area area)
 {
     const chess::Position &position = state_.game.at(state_.view);
-    // squares as large as the window allows, about as high as wide
-    static const Area sizes[] = {{0, 0, 9, 4}, {0, 0, 7, 3}, {0, 0, 4, 2}, {0, 0, 3, 1}};
-    Area size = sizes[3];
-    for (const Area &candidate : sizes)
-        if (candidate.w * 8 + 7 <= area.w && candidate.h * 8 + 4 <= area.h)
-        {
-            size = candidate;
-            break;
-        }
+    Area size = square_size(area.w, area.h);
+    large_picture_fits_ = size.h >= 3;
     int width = size.w * 8, height = size.h * 8;
     int left = area.x + (area.w - width - 5) / 2 + 5, top = area.y + (area.h - height - 4) / 2 + 2;
 
@@ -1046,7 +1074,9 @@ void App::draw_board(Area area)
             screen_.fill(cell, back);
 
             int middle_x = cell.x + (size.w - 1) / 2, middle_y = cell.y + (size.h - 1) / 2;
-            if (piece) screen_.write(middle_x, middle_y, solid(piece), is_white(piece) ? theme().white_piece : theme().black_piece, true);
+            Color ink = is_white(piece) ? theme().white_piece : theme().black_piece;
+            if (piece && large_pieces_ && large_picture_fits_) draw_picture(cell, piece, ink);
+            else if (piece) screen_.write(middle_x, middle_y, solid(piece), ink, true);
             else if (target) screen_.write(middle_x, middle_y, "●", mix(back, theme().black_piece, 0.6));
 
             if (cursor_shown_ && square == cursor_)
@@ -1335,7 +1365,8 @@ void App::draw()
     Area middle = {0, 1, width, height - 2};
     if (sidebar_ && width >= 60)
     {
-        bool two_sides = width >= 120;
+        // a second sidebar only when the board stays as large as without it
+        bool two_sides = square_size(width - 64, middle.h).h == square_size(width - 30, middle.h).h && width >= 120;
         Area left = {0, middle.y, 30, middle.h};
         screen_.fill(left, theme().side);
         Area right = {width - 34, middle.y, 34, middle.h};
