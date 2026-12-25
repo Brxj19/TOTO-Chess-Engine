@@ -79,6 +79,7 @@ TOTO
    ```
    go perft 5
    eval
+   see e4d5   (material won by a capture)
    ```
 
 ## Build options
