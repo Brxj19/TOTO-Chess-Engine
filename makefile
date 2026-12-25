@@ -33,15 +33,29 @@ OBJ = $(SRC:.c=.o)
 OBJ := $(OBJ:.cpp=.o)
 
 TARGET = tce
+
+# "toto", the program for people: play and analyse in the terminal
+CLI = toto
+CLI_OBJ = cli/main.o cli/commands.o cli/chess.o cli/engine.o cli/terminal.o cli/tui.o
 TCENNUE_CHECKER = tools/nnue_train/check_tcennue_loader
 TCENNUE_INFER_CHECKER = tools/nnue_train/check_tcennue_inference
 FILE ?= data/nnue_runs/baseline/tce_baseline.tcennue
 VECTORS ?= tools/nnue_train/test_vectors/inference_sample.json
 
+# "toto" uses parts of macOS and Linux that Windows does not have
+ifeq ($(OS),Windows_NT)
 all: $(TARGET)
+else
+all: $(TARGET) $(CLI)
+endif
 
 $(TARGET): $(OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(CLI): $(CLI_OBJ)
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+$(CLI_OBJ): CXXFLAGS += -std=c++17 -Wall -Wextra
 
 # -MMD tracks headers; .build-flags rebuilds everything when ARCH or OPT changes
 %.o: %.c .build-flags
@@ -53,11 +67,12 @@ $(TARGET): $(OBJ)
 .build-flags: FORCE
 	@echo '$(CC) $(CXX) $(CFLAGS)' | cmp -s - $@ || echo '$(CC) $(CXX) $(CFLAGS)' > $@
 
--include $(OBJ:.o=.d)
+-include $(OBJ:.o=.d) $(CLI_OBJ:.o=.d)
 
 # run automated tests
-test: $(TARGET)
+test: $(TARGET) $(CLI)
 	python3 tests/test_engine.py
+	python3 tests/test_toto.py
 	python3 tests/test_training_tools.py
 
 # same tests with memory and undefined behaviour checks (slower)
@@ -65,7 +80,7 @@ test-sanitize:
 	$(MAKE) test OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
 
 clean:
-	rm -f $(OBJ) $(OBJ:.o=.d) .build-flags $(TARGET) $(TCENNUE_CHECKER) $(TCENNUE_INFER_CHECKER)
+	rm -f $(OBJ) $(OBJ:.o=.d) $(CLI_OBJ) $(CLI_OBJ:.o=.d) .build-flags $(TARGET) $(CLI) $(TCENNUE_CHECKER) $(TCENNUE_INFER_CHECKER)
 
 check-tcennue: $(TCENNUE_CHECKER)
 	./$(TCENNUE_CHECKER) $(FILE)
