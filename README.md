@@ -75,7 +75,13 @@ TOTO
    go infinite
    ```
 7. **stop and quit commands** also work during a search
-8. **commands for testing** (not a part of UCI)
+8. **d command** shows the board (not a part of UCI). Other commands print nothing or text only,
+   so use a chess GUI to play on a real board
+   ```
+   position startpos moves e2e4
+   d
+   ```
+9. **commands for testing** (not a part of UCI)
    ```
    go perft 5
    eval

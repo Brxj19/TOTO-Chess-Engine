@@ -296,6 +296,12 @@ class Uci(EngineTestCase):
         self.assertTrue(any(line.startswith("id name") for line in output))
         self.engine.sync()
 
+    def test_board_display(self):
+        self.engine.send("position startpos moves e2e4")
+        board = "\n".join(self.engine.ask("d", "     Fifty move:"))
+        self.assertIn("black", board)
+        self.assertIn("a b c d e f g h", board)
+
     def test_go_without_position(self):
         self.assertNotEqual(self.engine.go("depth 3")[0], "(none)")
 
