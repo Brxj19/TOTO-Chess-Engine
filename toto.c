@@ -4610,6 +4610,10 @@ void uci_loop()
                 printf("info string see: not a capture\n");
         }
         
+        // print the board (not a part of UCI, for people in a terminal)
+        else if (strcmp(input, "d") == 0)
+            print_board();
+        
         // print static evaluation of the current position (not a part of UCI, for tests)
         else if (strncmp(input, "eval", 4) == 0)
         {
