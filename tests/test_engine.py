@@ -224,6 +224,40 @@ class Search(EngineTestCase):
         self.engine.sync()
 
 
+class Exchanges(EngineTestCase):
+    # material won by the capture: P 100, N 320, B 330, R 500, Q 900
+    CAPTURES = [
+        ("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5", 100),  # free pawn
+        ("4k3/8/4p3/3p4/8/8/3Q4/4K3 w - - 0 1", "d2d5", -800),  # queen for a pawn
+        ("4k3/8/4p3/3p4/8/2N5/8/4K3 w - - 0 1", "c3d5", -220),
+        ("3rk3/8/8/3p4/8/8/3R4/3RK3 w - - 0 1", "d2d5", 100),  # second rook protects through the first
+        ("3rk3/3r4/8/3p4/8/8/3R4/3RK3 w - - 0 1", "d2d5", -400),
+        ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", 100),  # en passant
+        ("3r3k/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7d8q", 1300),  # capture with promotion
+        ("2rr3k/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7d8q", 400),
+        ("8/8/4k3/3p4/8/8/3R4/4K3 w - - 0 1", "d2d5", -400),  # king recaptures
+        ("8/8/4k3/3p4/8/8/3R4/3RK3 w - - 0 1", "d2d5", 100),  # king can't recapture
+        ("4k3/2p5/3p4/8/8/8/3r4/K2R4 b - - 0 1", "d2d1", 500),
+    ]
+
+    def test_exchange_scores(self):
+        for fen, move, score in self.CAPTURES:
+            with self.subTest(fen=fen, move=move):
+                self.position(fen)
+                self.assertEqual(int(self.engine.ask("see " + move, "info string see")[-1].split()[-1]), score)
+
+    def test_sacrifices_are_still_found(self):
+        # Philidor's smothered mate gives up the queen
+        for fen, best_move, score in [
+            ("5r1k/6pp/7N/8/2Q5/8/8/6K1 w - - 0 1", "c4g8", "mate 2 "),
+        ]:
+            with self.subTest(fen=fen):
+                self.position(fen)
+                move, info = self.engine.go("depth 7")
+                self.assertEqual(move, best_move)
+                self.assertIn(score, info[-1])
+
+
 class TimeControl(EngineTestCase):
     def search_time(self, arguments):
         self.engine.send("position startpos")

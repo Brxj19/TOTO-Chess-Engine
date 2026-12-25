@@ -3250,16 +3250,138 @@ static inline void enable_pv_scoring(moves *move_list)
     }
 }
 
+/**********************************\
+ ==================================
+ 
+     Static exchange evaluation
+ 
+ ==================================
+\**********************************/
+
+// piece values used to judge exchanges [piece]
+static const int exchange_values[12] = { 100, 320, 330, 500, 900, 20000,
+                                         100, 320, 330, 500, 900, 20000 };
+
+// pieces of both sides attacking the square, with only occupied squares blocking
+static inline U64 get_attackers(int square, U64 occupied)
+{
+    return ((pawn_attacks[black][square] & bitboards[P]) |
+            (pawn_attacks[white][square] & bitboards[p]) |
+            (knight_attacks[square] & (bitboards[N] | bitboards[n])) |
+            (king_attacks[square] & (bitboards[K] | bitboards[k])) |
+            (get_bishop_attacks(square, occupied) & (bitboards[B] | bitboards[b] | bitboards[Q] | bitboards[q])) |
+            (get_rook_attacks(square, occupied) & (bitboards[R] | bitboards[r] | bitboards[Q] | bitboards[q])))
+            & occupied;
+}
+
+// piece captured by the move (a pawn on enpassant)
+static inline int get_captured_piece(int move)
+{
+    int first_piece = (side == white) ? p : P;
+    
+    for (int piece = first_piece; piece < first_piece + 6; piece++)
+        if (get_bit(bitboards[piece], get_move_target(move)))
+            return piece;
+    
+    return first_piece;
+}
+
+/*
+    Material won (or lost, if negative) by a capture when both sides keep
+    capturing on its target square with their least valuable piece, and
+    either side may stop when going on would only lose more.
+    
+    Pins and recaptures with promotion are ignored.
+*/
+static int exchange_score(int move)
+{
+    int target = get_move_target(move);
+    int promoted = get_move_promoted(move);
+    int attacker = side ^ 1;
+    U64 occupied = occupancies[both];
+    
+    // material balance after each capture, for the side that made it
+    int gain[33], depth = 0;
+    
+    // piece standing on the target square, the next one to be captured
+    int piece = promoted ? promoted : get_move_piece(move);
+    
+    gain[0] = exchange_values[get_captured_piece(move)];
+    if (promoted) gain[0] += exchange_values[promoted] - exchange_values[P];
+    
+    // make the first capture
+    pop_bit(occupied, get_move_source(move));
+    if (get_move_enpassant(move)) pop_bit(occupied, target + ((side == white) ? 8 : -8));
+    
+    while (1)
+    {
+        // removed pieces open lines for the ones behind them
+        U64 attackers = get_attackers(target, occupied);
+        int first_piece = (attacker == white) ? P : p;
+        int next_piece = -1;
+        U64 candidates = 0;
+        
+        // find the least valuable attacker
+        for (int bb_piece = first_piece; bb_piece < first_piece + 6; bb_piece++)
+            if ((candidates = attackers & bitboards[bb_piece]))
+            {
+                next_piece = bb_piece;
+                break;
+            }
+        
+        if (next_piece == -1)
+            break;
+        
+        // king can't capture a protected piece
+        if ((next_piece == K || next_piece == k))
+        {
+            U64 defenders = 0;
+            
+            for (int bb_piece = 0; bb_piece < 6; bb_piece++)
+                defenders |= bitboards[((attacker == white) ? p : P) + bb_piece];
+            
+            if (attackers & defenders) break;
+        }
+        
+        depth++;
+        gain[depth] = exchange_values[piece] - gain[depth - 1];
+        
+        piece = next_piece;
+        pop_bit(occupied, get_ls1b_index(candidates));
+        attacker ^= 1;
+    }
+    
+    // go back through the captures, each side takes only if it's worth it
+    while (depth)
+    {
+        if (gain[depth] > -gain[depth - 1]) gain[depth - 1] = -gain[depth];
+        depth--;
+    }
+    
+    return gain[0];
+}
+
+// capture loses material
+static inline int is_losing_capture(int move)
+{
+    // capturing something at least as valuable can't lose
+    if (exchange_values[get_captured_piece(move)] >= exchange_values[get_move_piece(move)])
+        return 0;
+    
+    return exchange_score(move) < 0;
+}
+
 /*  =======================
          Move ordering
     =======================
     
     1. PV move
-    2. Captures in MVV/LVA
+    2. Captures that don't lose material in MVV/LVA
     3. 1st killer move
     4. 2nd killer move
     5. History moves
     6. Unsorted moves
+    7. Captures that lose material
 */
 
 // score moves
@@ -3282,52 +3404,11 @@ static inline int score_move(int move)
     // score capture move
     if (get_move_capture(move))
     {
-        // init source piece
-        int piece = get_move_piece(move);
-        
-        // init target piece
-        int target_piece = P;
-        
-        // pick up bitboard piece index ranges depending on side
-        int start_piece, end_piece;
-        
-        // pick up side to move
-        if (side == white) { start_piece = p; end_piece = k; }
-        else { start_piece = P; end_piece = K; }
-        
-        // loop over bitboards opposite to the current side to move
-        for (int bb_piece = start_piece; bb_piece <= end_piece; bb_piece++)
-        {
-            // if there's a piece on the target square
-            if (get_bit(bitboards[bb_piece], get_move_target(move)))
-            {
-                // remove it from corresponding bitboard
-                target_piece = bb_piece;
-                break;
-            }
-        }
-        
-	    /* extract move features
-	    int source_square = get_move_source(move);
-	    int target_square = get_move_target(move);	
-
-	    // make the first capture, so that X-ray defender show up
-	    pop_bit(bitboards[piece], source_square);
-
-	    // captures of undefended pieces are good by definition
-	    if (!is_square_attacked(target_square, side ^ 1)) {
-		    // restore captured piece
-		    set_bit(bitboards[piece], source_square);
-		    
-		    // score undefended captures greater than other captures
-		    return 15000;
-	    }
-	    
-	    // restore captured piece
-	    set_bit(bitboards[piece], source_square);*/
-                
         // score move by MVV LVA lookup [source piece][target piece]
-        return mvv_lva[piece][target_piece] + 10000;
+        int score = mvv_lva[get_move_piece(move)][get_captured_piece(move)];
+        
+        // losing captures go after all the quiet moves
+        return is_losing_capture(move) ? score - 10000 : score + 10000;
     }
     
     // score quiet move
@@ -3353,7 +3434,7 @@ static inline int score_move(int move)
 static inline int sort_moves(moves *move_list, int best_move)
 {
     // move scores
-    int move_scores[move_list->count];
+    int move_scores[256];
     
     // score all the moves within a move list
     for (int count = 0; count < move_list->count; count++)
@@ -3459,6 +3540,15 @@ static inline int quiescence(int alpha, int beta)
     
     // generate moves
     generate_moves(move_list);
+    
+    // keep only captures that don't lose material
+    int captures = 0;
+    
+    for (int count = 0; count < move_list->count; count++)
+        if (get_move_capture(move_list->moves[count]) && !is_losing_capture(move_list->moves[count]))
+            move_list->moves[captures++] = move_list->moves[count];
+    
+    move_list->count = captures;
     
     // sort moves
     sort_moves(move_list, 0);
@@ -4508,6 +4598,17 @@ void uci_loop()
         else if (strncmp(input, "go", 2) == 0)
             // call parse go function
             parse_go(input);
+        
+        // print material won by a capture (not a part of UCI, for tests)
+        else if (strncmp(input, "see ", 4) == 0)
+        {
+            int move = parse_move(input + 4);
+            
+            if (move && get_move_capture(move))
+                printf("info string see %d\n", exchange_score(move));
+            else
+                printf("info string see: not a capture\n");
+        }
         
         // print static evaluation of the current position (not a part of UCI, for tests)
         else if (strncmp(input, "eval", 4) == 0)
