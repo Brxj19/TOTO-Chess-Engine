@@ -178,10 +178,12 @@ void Screen::remove_pieces(Area area)
     pieces_.erase(std::remove_if(pieces_.begin(), pieces_.end(), touches), pieces_.end());
 }
 
-void Screen::set_images(Images images, double cell_shape)
+void Screen::set_images(Images images, double cell_width, double cell_height)
 {
     images_ = images;
-    cell_shape_ = cell_shape;
+    if (images == Images::sixel && (cell_width != cell_width_ || cell_height != cell_height_)) redraw_everything();
+    cell_width_ = cell_width;
+    cell_height_ = cell_height;
 }
 
 void Screen::show_kitty_pieces(std::string &out)
@@ -196,7 +198,7 @@ void Screen::show_kitty_pieces(std::string &out)
         return "i=" + std::to_string(static_cast<unsigned char>(piece.piece)) + ",p=" + std::to_string(piece.area.y * width_ + piece.area.x + 1);
     };
 
-    double shape = pieces_.empty() ? sent_shape_ : pieces_[0].area.w * cell_shape_ / pieces_[0].area.h;
+    double shape = pieces_.empty() ? sent_shape_ : pieces_[0].area.w * cell_width_ / (pieces_[0].area.h * cell_height_);
     if (shape != sent_shape_)
     {
         out += "\x1b_Ga=d,d=A,q=2\x1b\\"; // forget all images
@@ -223,7 +225,7 @@ void Screen::show_kitty_pieces(std::string &out)
             }
         }
         char place[96];
-        std::snprintf(place, sizeof(place), "\x1b[%d;%dH\x1b_Ga=p,c=%d,r=%d,C=1,z=-1,q=2,", piece.area.y + 1, piece.area.x + 1, piece.area.w, piece.area.h);
+        std::snprintf(place, sizeof(place), "\x1b[%d;%dH\x1b_Ga=p,c=%d,r=%d,C=1,q=2,", piece.area.y + 1, piece.area.x + 1, piece.area.w, piece.area.h);
         out += place + name(piece) + "\x1b\\";
     }
 }
@@ -233,11 +235,21 @@ void Screen::show_iterm_pieces(std::string &out)
     for (const Piece &piece : pieces_)
     {
         if (std::find(shown_pieces_.begin(), shown_pieces_.end(), piece) != shown_pieces_.end()) continue;
-        std::string png = piece_png(piece.piece, piece.area.w * cell_shape_ / piece.area.h, &piece.back);
+        std::string png = piece_png(piece.piece, piece.area.w * cell_width_ / (piece.area.h * cell_height_), &piece.back);
         char start[160];
         std::snprintf(start, sizeof(start), "\x1b[%d;%dH\x1b]1337;File=inline=1;size=%zu;width=%d;height=%d;preserveAspectRatio=0;doNotMoveCursor=1:",
                       piece.area.y + 1, piece.area.x + 1, png.size(), piece.area.w, piece.area.h);
         out += start + base64(png) + "\a";
+    }
+}
+
+void Screen::show_sixel_pieces(std::string &out)
+{
+    for (const Piece &piece : pieces_)
+    {
+        if (std::find(shown_pieces_.begin(), shown_pieces_.end(), piece) != shown_pieces_.end()) continue;
+        out += "\x1b[" + std::to_string(piece.area.y + 1) + ";" + std::to_string(piece.area.x + 1) + "H";
+        out += piece_sixel(piece.piece, static_cast<int>(piece.area.w * cell_width_), static_cast<int>(piece.area.h * cell_height_), piece.back);
     }
 }
 
@@ -253,6 +265,21 @@ void Screen::show(int fd, bool true_color)
         for (const Piece &piece : pieces_)
             for (int y = piece.area.y; y < std::min(height_, piece.area.bottom()); y++)
                 for (int x = piece.area.x; x < std::min(width_, piece.area.right()); x++) covered[static_cast<size_t>(y * width_ + x)] = true;
+    // Sixel images disappear when the characters under them are written again. That happens when
+    // their color changes, for example behind a dialog, so the pieces take part in that.
+    if (images_ == Images::sixel)
+        for (Piece &piece : pieces_) piece.back = cells_[static_cast<size_t>(piece.area.y * width_ + piece.area.x)].back;
+    if (images_ == Images::sixel && !everything)
+    {
+        auto clean = [&](const std::vector<Piece> &pieces, const std::vector<Piece> &others) {
+            for (const Piece &piece : pieces)
+                if (std::find(others.begin(), others.end(), piece) == others.end())
+                    for (int y = piece.area.y; y < std::min(height_, piece.area.bottom()); y++)
+                        for (int x = piece.area.x; x < std::min(width_, piece.area.right()); x++) shown_[static_cast<size_t>(y * width_ + x)].glyph = 0;
+        };
+        clean(shown_pieces_, pieces_);
+        clean(pieces_, shown_pieces_);
+    }
     std::string out = "\x1b[?2026h"; // terminals that know this draw the frame in one go
     char code[48];
     auto set_color = [&](int target, Color color) {
@@ -290,6 +317,7 @@ void Screen::show(int fd, bool true_color)
     }
     if (images_ == Images::kitty) show_kitty_pieces(out);
     if (images_ == Images::iterm) show_iterm_pieces(out);
+    if (images_ == Images::sixel) show_sixel_pieces(out);
     out += "\x1b[?2026l";
     shown_ = cells_;
     shown_pieces_ = pieces_;
@@ -418,6 +446,20 @@ size_t KeyReader::sequence(size_t at, std::vector<Event> &events)
             default: break;
         }
     }
+    else if (last == 'c' && !body.empty() && body[0] == '?')
+    {
+        // a list of numbers, where 4 stands for sixel images
+        Event event;
+        event.kind = Event::abilities;
+        event.sixel = (body + ";").find(";4;") != std::string::npos;
+        events.push_back(event);
+    }
+    else if (last == 't')
+    {
+        Event event;
+        event.kind = Event::cell_size;
+        if (std::sscanf(body.c_str(), "6;%d;%d", &event.y, &event.x) == 2 && event.x > 0 && event.y > 0) events.push_back(event);
+    }
     else if (uint32_t code = letter_key(last)) send(code);
     return end + 1 - at;
 }
@@ -466,16 +508,17 @@ Terminal::Terminal()
     // Apple's Terminal shows wrong colors for 24 bit codes before macOS 26
     true_color_ = promised || !program || std::strcmp(program, "Apple_Terminal") != 0;
 
-    // TOTO_IMAGES=kitty, iterm or off overrides what we find out
+    // TOTO_IMAGES=kitty, iterm, sixel or off overrides what we find out
     const char *chosen = std::getenv("TOTO_IMAGES"), *local = std::getenv("LC_TERMINAL");
     std::string wanted = chosen ? chosen : "", name = program ? program : "";
-    bool ask = false;
+    in_vscode_ = name == "vscode"; // and the editors made from it, such as Cursor
     if (wanted == "kitty") images_ = Images::kitty;
     else if (wanted == "iterm") images_ = Images::iterm;
-    else if (wanted.empty() && !std::getenv("TMUX")) // tmux passes no images on
+    else if (wanted == "sixel") images_ = Images::sixel;
+    else if (wanted.empty() && !std::getenv("TMUX")) // tmux loses images, even those it knows
     {
         if (name == "iTerm.app" || name == "WezTerm" || (local && !std::strcmp(local, "iTerm2"))) images_ = Images::iterm;
-        else ask = name != "Apple_Terminal"; // which has no images and would print the question
+        else asked_ = name != "Apple_Terminal"; // which has no images and would print the question
     }
 
     if (pipe(signal_pipe) == 0)
@@ -499,7 +542,11 @@ Terminal::Terminal()
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
     // second screen, no cursor, mouse with movement, exact mouse positions, marked pastes
     write_all(STDOUT_FILENO, "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h");
-    if (ask) write_all(STDOUT_FILENO, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    // VS Code says yes to kitty images as well, but shows each image only once.
+    // Every terminal answers the last question, so after that we know everything.
+    if (asked_ && !in_vscode_) write_all(STDOUT_FILENO, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    if (asked_ || images_ == Images::sixel) write_all(STDOUT_FILENO, "\x1b[16t");
+    if (asked_) write_all(STDOUT_FILENO, "\x1b[c");
 }
 
 Terminal::~Terminal()
@@ -509,15 +556,16 @@ Terminal::~Terminal()
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_);
 }
 
-void Terminal::size(int *width, int *height, double *cell_shape) const
+void Terminal::size(int *width, int *height, double *cell_width, double *cell_height) const
 {
     winsize window = {};
     bool known = ioctl(STDOUT_FILENO, TIOCGWINSZ, &window) == 0 && window.ws_col && window.ws_row;
     *width = known ? window.ws_col : 80;
     *height = known ? window.ws_row : 24;
-    // most fonts are about twice as high as wide
     bool measured = known && window.ws_xpixel && window.ws_ypixel;
-    *cell_shape = measured ? static_cast<double>(window.ws_xpixel) / window.ws_col / (static_cast<double>(window.ws_ypixel) / window.ws_row) : 0.5;
+    // most fonts are about twice as high as wide, and Windows Terminal scales images as if it was 10 to 20
+    *cell_width = cell_width_ ? cell_width_ : measured ? static_cast<double>(window.ws_xpixel) / window.ws_col : 10;
+    *cell_height = cell_height_ ? cell_height_ : measured ? static_cast<double>(window.ws_ypixel) / window.ws_row : 20;
 }
 
 std::vector<Event> Terminal::wait(int timeout_ms, int extra_fd, bool *extra_ready)
@@ -539,6 +587,7 @@ std::vector<Event> Terminal::wait(int timeout_ms, int extra_fd, bool *extra_read
         Event event;
         event.kind = length > 0 && std::memchr(bytes, 'q', static_cast<size_t>(length)) ? Event::hang_up : Event::resize;
         events.push_back(event);
+        if ((asked_ || images_ == Images::sixel) && event.kind == Event::resize) write_all(STDOUT_FILENO, "\x1b[16t"); // the font may have changed
     }
     if (ready[0].revents)
     {
@@ -553,7 +602,19 @@ std::vector<Event> Terminal::wait(int timeout_ms, int extra_fd, bool *extra_read
     }
     else if (half_key) reader_.give_up_waiting(events);
     for (const Event &event : events)
-        if (event.kind == Event::kitty_images && images_ == Images::none) images_ = Images::kitty;
+    {
+        if (event.kind == Event::kitty_images && asked_ && images_ == Images::none) images_ = Images::kitty;
+        if (event.kind == Event::cell_size)
+        {
+            cell_width_ = event.x;
+            cell_height_ = event.y;
+        }
+        if (event.kind == Event::abilities)
+        {
+            answered_ = true;
+            if (event.sixel && asked_ && images_ == Images::none) images_ = in_vscode_ ? Images::iterm : Images::sixel;
+        }
+    }
     *extra_ready = ready[2].revents != 0;
     return events;
 }

@@ -1,4 +1,5 @@
 {
+    "terminal.integrated.enableImages": true,
     "files.associations": {
         "string.h": "c",
         "stdlib.h": "c",

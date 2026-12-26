@@ -41,6 +41,8 @@ const Theme themes[] = {
      rgb(0xe9c46a), rgb(0x8ecae6), rgb(0xd9b98c), rgb(0x9c6f47), rgb(0xffffff), rgb(0x120c08)},
 };
 
+const char *const pictures_advice = "For smooth pieces, turn on terminal.integrated.enableImages in VS Code and open a new terminal.";
+
 const char *const solid_pieces = "kqrbnp";
 std::string solid(char piece)
 {
@@ -130,7 +132,8 @@ private:
     void draw();
     void draw_top();
     void draw_bottom();
-    static Area square_size(int width, int height);
+    Area square_size(int width, int height) const;
+    void draw_tile(Area cell, char piece);
     void draw_board(Area area);
     void draw_player(int x, int y, int width, bool white);
     void draw_moves(Area area);
@@ -161,6 +164,7 @@ private:
     bool sidebar_ = true;
     bool pictures_ = true;             // wanted, if the terminal can show them
     bool pictures_possible_ = false;
+    bool pictures_turned_off_ = false; // by a setting of the terminal
     int cursor_ = chess::make_square(4, 1);
     bool cursor_shown_ = false;
     int selected_ = -1;
@@ -547,7 +551,8 @@ void App::make_commands()
         say(std::string("Theme: ") + theme().name);
     });
     add("Pieces as pictures or characters", "b", {'b'}, [this] {
-        if (!pictures_possible_) return say("This terminal can't show pictures. iTerm2, Ghostty, kitty and WezTerm can.", false, 8);
+        if (pictures_turned_off_) return say(pictures_advice, false, 12);
+        if (!pictures_possible_) return say("This terminal can't show pictures. iTerm2, Ghostty, kitty, WezTerm and VS Code can.", false, 8);
         pictures_ = !pictures_;
     });
     add("Show or hide the sidebar", "Ctrl+B", {'b'}, [this] { sidebar_ = !sidebar_; }, nullptr, true);
@@ -700,6 +705,8 @@ void App::handle(const Event &event)
         case Event::hang_up: running_ = false; break;
         case Event::resize:       // run() asks for the size every time
         case Event::kitty_images: // and for images
+        case Event::abilities:
+        case Event::cell_size:
             break;
         case Event::paste:
             if (popup_ == Popup::input || popup_ == Popup::palette)
@@ -992,12 +999,34 @@ void App::draw_player(int x, int y, int width, bool white)
 }
 
 // Squares as large as the space allows, about as high as wide
-Area App::square_size(int width, int height)
+Area App::square_size(int width, int height) const
 {
-    static const Area sizes[] = {{0, 0, 11, 5}, {0, 0, 9, 4}, {0, 0, 7, 3}, {0, 0, 4, 2}, {0, 0, 3, 1}};
+    static const Area sizes[] = {{0, 0, 11, 5}, {0, 0, 9, 4}, {0, 0, 7, 3}, {0, 0, 5, 2}, {0, 0, 4, 2}, {0, 0, 3, 1}};
     for (const Area &size : sizes)
+    {
+        // a character can't stand in the middle of four rows
+        if (size.h == 4 && !(pictures_ && pictures_possible_)) continue;
         if (size.w * 8 + 7 <= width && size.h * 8 + 4 <= height) return size;
-    return sizes[4];
+    }
+    return sizes[5];
+}
+
+// A piece without pictures: its character on a white or black tile. Some terminals change the color of
+// characters that are hard to read, so a white piece on a light square could turn black without the tile.
+void App::draw_tile(Area cell, char piece)
+{
+    Color tile = is_white(piece) ? theme().white_piece : theme().black_piece;
+    Color ink = is_white(piece) ? theme().black_piece : theme().white_piece;
+    int x = cell.x + (cell.w - 1) / 2, y = cell.y + (cell.h - 1) / 2;
+    int reach = cell.w >= 11 ? 3 : cell.w >= 7 ? 2 : cell.w >= 5 ? 1 : 0;
+    if (reach == 3) screen_.fill({x - 3, y - 1, 7, 3}, tile);
+    else screen_.fill({x - reach, y, reach * 2 + 1, 1}, tile);
+    if (reach == 2)
+    {
+        screen_.write(x - 2, y - 1, "▄▄▄▄▄", tile);
+        screen_.write(x - 2, y + 1, "▀▀▀▀▀", tile);
+    }
+    screen_.write(x, y, solid(piece), ink, true);
 }
 
 void App::draw_board(Area area)
@@ -1056,7 +1085,6 @@ void App::draw_board(Area area)
             screen_.fill(cell, back);
 
             int middle_x = cell.x + (size.w - 1) / 2, middle_y = cell.y + (size.h - 1) / 2;
-            Color ink = is_white(piece) ? theme().white_piece : theme().black_piece;
             if (piece && pictures_ && pictures_possible_ && size.h >= 2)
             {
                 // an image may hide the frame of the cursor, so the square shows it as well
@@ -1064,7 +1092,7 @@ void App::draw_board(Area area)
                 screen_.fill(cell, back);
                 screen_.place_piece(cell, piece, back);
             }
-            else if (piece) screen_.write(middle_x, middle_y, solid(piece), ink, true);
+            else if (piece) draw_tile(cell, piece);
             else if (target) screen_.write(middle_x, middle_y, "●", mix(back, theme().black_piece, 0.6));
 
             if (cursor_shown_ && square == cursor_)
@@ -1395,10 +1423,15 @@ int App::run()
     {
         direct_engine();
         int width, height;
-        double cell_shape;
-        terminal.size(&width, &height, &cell_shape);
+        double cell_width, cell_height;
+        terminal.size(&width, &height, &cell_width, &cell_height);
         pictures_possible_ = terminal.images() != Images::none;
-        screen_.set_images(terminal.images(), cell_shape);
+        screen_.set_images(terminal.images(), cell_width, cell_height);
+        if (terminal.images_turned_off() && !pictures_turned_off_)
+        {
+            pictures_turned_off_ = true;
+            say(pictures_advice, false, 12);
+        }
         if (width != screen_.width() || height != screen_.height()) screen_.resize(width, height);
         draw();
         screen_.show(STDOUT_FILENO, terminal.true_color());

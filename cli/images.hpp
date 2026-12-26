@@ -9,4 +9,7 @@
 // Without "back" everything around the piece is transparent.
 std::string piece_png(char piece, double shape, const Color *back);
 
+// The same as sixel graphics, which older terminals know. The size is in dots of the screen.
+std::string piece_sixel(char piece, int width, int height, Color back);
+
 std::string base64(const std::string &data);

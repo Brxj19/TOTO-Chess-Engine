@@ -187,8 +187,8 @@ class Window:
 
     def interpret(self):
         token = re.compile(rb"\x1b\[([?0-9;]*)([a-zA-Z])|([\x00-\x1a\x1c-\x7f]|[\xc0-\xff][\x80-\xbf]+)")
-        # images: what the app sends for them ends with ESC \ or BEL
-        parts = re.split(rb"(\x1b_G.*?\x1b\\|\x1b\]1337;.*?\x07)", self.unread, flags=re.S)
+        # images: what the app sends for them (kitty, iTerm2, sixel) ends with ESC \ or BEL
+        parts = re.split(rb"(\x1b_G.*?\x1b\\|\x1b\]1337;.*?\x07|\x1bP.*?\x1b\\)", self.unread, flags=re.S)
         if len(parts) > 1:
             self.images += parts[1::2]
             self.unread = b"".join(parts[0::2])
@@ -483,6 +483,56 @@ class FullScreen(unittest.TestCase):
         window.type("\x1b_Gi=31;OK\x1b\\")
         window.wait(lambda: sum(b"a=p" in image for image in window.images) == 32)
 
+    def test_piece_images_in_vscode(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="vscode", LC_TERMINAL="")
+        if "TMUX" in os.environ:
+            self.skipTest("tmux passes no images on")
+        self.assertEqual(window.images, [])  # not asked about kitty images, which it shows only once each
+        window.type("\x1b[?62;4;9;22c")
+        window.wait(lambda: sum(b"]1337;File=" in image for image in window.images) == 32)
+
+    def test_vscode_with_images_turned_off(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="vscode", LC_TERMINAL="", width=130)
+        if "TMUX" in os.environ:
+            self.skipTest("tmux passes no images on")
+        window.type("\x1b[?1;2c")
+        window.wait("turn on terminal.integrated.enableImages")
+        self.assertEqual(window.images, [])
+
+    def test_piece_images_as_sixel(self):
+        window = self.open(TOTO_IMAGES="", TERM_PROGRAM="", LC_TERMINAL="")
+        if "TMUX" in os.environ:
+            self.skipTest("tmux passes no images on")
+        window.type("\x1b[6;18;9t", "\x1b[?62;4c")
+        sixels = lambda: [image for image in window.images if image.startswith(b"\x1bP")]
+        window.wait(lambda: len(sixels()) == 32)
+        for image in sixels():
+            # 7 x 3 characters of 9 x 18 dots, in rows of 6 dots that never leave the square
+            self.assertTrue(image.startswith(b'\x1bP0;1;0q"1;1;63;54#'))
+            rows = image[:-2].split(b'"', 1)[1].split(b"-")
+            self.assertEqual(len(rows), 9)
+            for line in b"-".join(rows[1:]).replace(b"-", b"$").split(b"$"):
+                drawn = re.sub(rb"!(\d+)(.)", lambda match: match.group(2) * int(match.group(1)), re.sub(rb"#\d+", b"", line))
+                self.assertLessEqual(len(drawn), 63)
+        # a dialog makes the board darker, which wipes the pieces away: they are drawn again, and once more after it
+        window.images.clear()
+        window.type("m")
+        window.wait(lambda: len(sixels()) > 10)
+        window.images.clear()
+        window.type("\x1b")
+        window.wait(lambda: len(sixels()) == 32)
+
+    def test_pieces_keep_their_color(self):
+        """Some terminals recolor text that is hard to read, so white pieces need a white tile."""
+        for width, height in [(70, 24), (80, 24), (100, 32), (160, 48)]:
+            with self.subTest(width=width):
+                window = self.open(width=width, height=height)
+                tiles = {name: window.grid[window.square(name)][1] for name in ("a1", "b1", "a8", "b8")}
+                for name, style in tiles.items():
+                    white = ("2", "255", "255", "255")
+                    self.assertEqual(style["back" if name[1] == "1" else "fore"], white)
+                self.assertEqual(tiles["a1"], {**tiles["b1"]})
+
     def test_no_images_in_apple_terminal(self):
         window = self.open(TOTO_IMAGES="", TERM_PROGRAM="Apple_Terminal", LC_TERMINAL="")
         window.type("b")
@@ -491,9 +541,13 @@ class FullScreen(unittest.TestCase):
         self.assertEqual(window.piece("e1"), "♚")
 
     def test_board_grows_with_the_window(self):
-        for width, height, rows in [(80, 24, 2), (100, 32, 3), (120, 40, 4), (150, 40, 4), (160, 48, 5)]:
-            with self.subTest(width=width):
-                window = self.open(width=width, height=height)
+        # four rows have no middle for a character, so only pictures use them
+        for images, width, height, rows in [
+            ("off", 80, 24, 2), ("off", 100, 32, 3), ("off", 120, 40, 3), ("off", 160, 48, 5),
+            ("kitty", 80, 24, 2), ("kitty", 120, 40, 4), ("kitty", 150, 40, 4), ("kitty", 160, 48, 5),
+        ]:  # fmt: skip
+            with self.subTest(images=images, width=width):
+                window = self.open(width=width, height=height, TOTO_IMAGES=images)
                 self.assertEqual(window.square("e1")[1] - window.square("e2")[1], rows)
 
     def test_pasted_text_is_no_shortcut(self):
