@@ -16,10 +16,9 @@ TOTO
 ├── nnue_eval.c               #stockfish nnue wrapper implementations
 ├── nnue_eval.h               #stockfish nnue wrapper header
 ├── nn-eba324f53044.nnue      #stockfish nnue file
-├── cli                       #"toto": the full screen app and the commands for people
+├── cli                       #"toto": the commands for people
 ├── tce_nnue                  #TCE-owned nnue evaluation
 ├── tools/nnue_train          #TCE-owned nnue training tools
-├── tools/pieces              #draws the pictures of the chess pieces
 ├── tests                     #automated tests
 └── README.md                 # Documentation for the project
 ```
@@ -40,7 +39,7 @@ TOTO
 
 3. **Play:**
    ```
-   ./toto
+   ./toto play
    ```
 
 The build makes two programs: `toto` is for people, `tce` is the engine that `toto` and chess apps talk to.
@@ -48,34 +47,8 @@ The build makes two programs: `toto` is for people, `tce` is the engine that `to
 
 ## Play and analyse in the terminal
 
-`./toto` opens a full screen app:
-
-![A game against TOTO](docs/toto-play.png)
-
-![A reviewed game in analysis](docs/toto-analysis.png)
-
-- **Play** (`1`) is a game against the computer at one of 7 levels, or between two people.
-- **Analysis** (`2`) shows the engine's score and best line for any position while you move for both sides.
-- Move by clicking a piece and its square, with the arrows and `Enter`, or by typing (`m`, then `Nf3`).
-- `v` reviews the whole game and marks the mistakes, `h` gives a hint, `u` takes a move back.
-- `s` and `o` save and open PGN files. `./toto game.pgn` opens one directly.
-- `Ctrl+P` finds every command, `?` lists the keys, `t` changes the colors.
-- The board grows with the window, and the pieces are smooth pictures where the terminal can show them:
-
-  | Terminal | Pieces |
-  | --- | --- |
-  | iTerm2, WezTerm, kitty, Ghostty, Konsole | pictures |
-  | foot, Windows Terminal (WSL) and others with sixel images | pictures |
-  | VS Code and editors made from it | pictures, once `terminal.integrated.enableImages` is on (it is in this folder) |
-  | Apple's Terminal, tmux and all others | characters on white and black tiles |
-
-  `b` switches between the two. If the pictures look wrong, start with `TOTO_IMAGES=off ./toto`; `kitty`, `iterm` and
-  `sixel` choose a kind of image.
-
-The same things work as plain commands:
-
 ```
-./toto play --level 3              # play in plain text
+./toto play --level 3              # play a game
 ./toto analyse --moves "e4 e5"     # find the best move
 ./toto analyse "FEN" --best        # print only the move, for scripts
 ./toto review game.pgn             # find the mistakes in a game
@@ -83,6 +56,9 @@ The same things work as plain commands:
 ./toto bench                       # measure the speed of the engine
 ./toto help                        # everything else
 ```
+
+For a real board, use [Tempo](https://github.com/Brxj19/Tempo). It is a chess app for the desktop, and `tempo_tui` is its
+full screen app for the terminal. Add `tce` as an engine there.
 
 ## Engine commands (UCI)
 
@@ -118,8 +94,8 @@ The same things work as plain commands:
    go infinite
    ```
 7. **stop and quit commands** also work during a search
-8. **d command** shows the board (not a part of UCI). To play on a real
-   board use `./toto`
+8. **d command** shows the board (not a part of UCI). To play a game
+   use `./toto play`
    ```
    position startpos moves e2e4
    d

@@ -17,7 +17,6 @@ struct Score
 
     std::string text() const;       // "+0.35", "-1.20", "M3", "-M3"
     int centipawns() const;         // clamped to +-1000, so that lost positions compare sensibly
-    double white_share() const;     // 0 = Black wins, 0.5 = equal, 1 = White wins
 };
 
 Score score_of_ending(const chess::Game &game, int ply);
@@ -54,20 +53,12 @@ public:
 
     bool start(std::string *error);
     bool running() const { return pid_ > 0; }
-    int output_fd() const { return output_; }
 
     // Starts a search and drops the one before it, if any
     void search(const chess::Game &game, int ply, const std::string &limits);
     // Ends the search early. finish() still reports its move.
     void stop();
-    // Ends the search and never reports it
-    void cancel();
-    bool searching() const { return searching_; }
     void new_game();
-
-    // Read what the engine said. Call it when output_fd() is readable.
-    // The callbacks get only what belongs to the current search.
-    void read(const std::function<void(const SearchInfo &)> &progress, const std::function<void(const std::string &)> &finish);
 
     // Blocking search for the command line tools. False when the engine is gone.
     bool search_and_wait(const chess::Game &game, int ply, const std::string &limits, SearchInfo *info, std::string *best_move,
@@ -76,6 +67,10 @@ public:
     const std::string &problem() const { return problem_; } // for example a missing network
 
 private:
+    // Ends the search and never reports it
+    void cancel();
+    // Reads what the engine said. The callbacks get only what belongs to the current search.
+    void read(const std::function<void(const SearchInfo &)> &progress, const std::function<void(const std::string &)> &finish);
     void send(const std::string &text);
     void close_all();
 
