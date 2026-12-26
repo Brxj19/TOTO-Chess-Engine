@@ -1,6 +1,5 @@
 // "toto": play and analyse chess in the terminal with the TCE engine.
 #include "commands.hpp"
-#include "tui.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -37,16 +36,10 @@ int main(int argc, char **argv)
     std::string program = program_path(argv[0]);
     std::vector<std::string> arguments(argv + 1, argv + argc);
 
-    if (!arguments.empty())
+    if (arguments.empty() || arguments[0] == "help" || arguments[0] == "--help" || arguments[0] == "-h")
     {
-        std::string first = arguments[0];
-        if (first == "help" || first == "--help" || first == "-h")
-        {
-            print_help();
-            return 0;
-        }
-        bool is_file = first.size() > 4 && first.substr(first.size() - 4) == ".pgn";
-        if (!is_file || arguments.size() > 1) return run_command(program, first, {arguments.begin() + 1, arguments.end()});
+        print_help();
+        return 0;
     }
-    return run_tui(program, arguments.empty() ? "" : arguments[0]);
+    return run_command(program, arguments[0], {arguments.begin() + 1, arguments.end()});
 }

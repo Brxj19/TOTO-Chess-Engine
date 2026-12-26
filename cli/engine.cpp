@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -33,13 +32,6 @@ int Score::centipawns() const
 {
     if (mate) return value < 0 ? -1000 : 1000;
     return std::clamp(value, -1000, 1000);
-}
-
-double Score::white_share() const
-{
-    if (!known) return 0.5;
-    if (mate) return value < 0 ? 0.0 : 1.0;
-    return 1.0 / (1.0 + std::exp(-value / 250.0));
 }
 
 Score score_of_ending(const chess::Game &game, int ply)

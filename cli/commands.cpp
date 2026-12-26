@@ -245,6 +245,16 @@ int analyse(const std::string &program, const std::vector<std::string> &argument
     return 0;
 }
 
+// False when the file can't be read
+bool read_file(const std::string &path, std::string *text)
+{
+    std::ifstream file(path, std::ios::binary);
+    std::ostringstream content;
+    if (!file || !(content << file.rdbuf())) return false;
+    *text = content.str();
+    return true;
+}
+
 int review(const std::string &program, const std::vector<std::string> &arguments)
 {
     Options options(arguments, {}, {"--time", "--depth"});
@@ -461,21 +471,10 @@ int play(const std::string &program, const std::vector<std::string> &arguments)
 
 } // namespace
 
-bool read_file(const std::string &path, std::string *text)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::ostringstream content;
-    if (!file || !(content << file.rdbuf())) return false;
-    *text = content.str();
-    return true;
-}
-
 void print_help()
 {
     std::cout << "TOTO chess\n\n"
-                 "  toto                     open the full screen app\n"
-                 "  toto FILE.pgn            open a saved game in it\n\n"
-                 "  toto play                play in plain text\n"
+                 "  toto play                play a game\n"
                  "      --black, --random    choose your side (White by default)\n"
                  "      --level N            strength from 1 to " << levels.size() << " (default " << default_level + 1 << ")\n"
                  "      --time S, --depth N  or set the thinking time in seconds, or the depth\n"
@@ -490,7 +489,8 @@ void print_help()
                  "      --moves \"e4 e5\", --flip\n"
                  "  toto bench [--depth N]   measure the speed of the engine\n"
                  "  toto perft N [FEN]       count positions, to test the rules\n\n"
-                 "The engine itself is \"tce\". Chess apps that speak UCI use that program.\n";
+                 "The engine itself is \"tce\". Chess apps that speak UCI use that program.\n"
+                 "Tempo is such an app, for the desktop and the terminal: https://github.com/Brxj19/Tempo\n";
 }
 
 int run_command(const std::string &program, const std::string &name, const std::vector<std::string> &arguments)
