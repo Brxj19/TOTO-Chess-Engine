@@ -16,8 +16,10 @@ TOTO
 ├── nnue_eval.c               #stockfish nnue wrapper implementations
 ├── nnue_eval.h               #stockfish nnue wrapper header
 ├── nn-eba324f53044.nnue      #stockfish nnue file
+├── cli                       #"toto": the full screen app and the commands for people
 ├── tce_nnue                  #TCE-owned nnue evaluation
 ├── tools/nnue_train          #TCE-owned nnue training tools
+├── tools/pieces              #draws the pictures of the chess pieces
 ├── tests                     #automated tests
 └── README.md                 # Documentation for the project
 ```
@@ -36,14 +38,46 @@ TOTO
    make
    ```
 
-3. **Run the application:**
+3. **Play:**
    ```
-   ./tce
+   ./toto
    ```
 
-## Usage
-  
-- The chess engine can be run from the command line. Follow the prompts to make moves and interact with the engine.
+The build makes two programs: `toto` is for people, `tce` is the engine that `toto` and chess apps talk to.
+`toto` needs macOS or Linux.
+
+## Play and analyse in the terminal
+
+`./toto` opens a full screen app:
+
+![A game against TOTO](docs/toto-play.png)
+
+![A reviewed game in analysis](docs/toto-analysis.png)
+
+- **Play** (`1`) is a game against the computer at one of 7 levels, or between two people.
+- **Analysis** (`2`) shows the engine's score and best line for any position while you move for both sides.
+- Move by clicking a piece and its square, with the arrows and `Enter`, or by typing (`m`, then `Nf3`).
+- `v` reviews the whole game and marks the mistakes, `h` gives a hint, `u` takes a move back.
+- `s` and `o` save and open PGN files. `./toto game.pgn` opens one directly.
+- `Ctrl+P` finds every command, `?` lists the keys, `t` changes the colors.
+- Pieces are smooth pictures in iTerm2, Ghostty, kitty and WezTerm, and characters in other terminals, such as Apple's
+  Terminal, which can't show images. The board grows with the window. `b` switches between the two.
+
+The same things work as plain commands:
+
+```
+./toto play --level 3              # play in plain text
+./toto analyse --moves "e4 e5"     # find the best move
+./toto analyse "FEN" --best        # print only the move, for scripts
+./toto review game.pgn             # find the mistakes in a game
+./toto show "FEN"                  # draw a position and list its legal moves
+./toto bench                       # measure the speed of the engine
+./toto help                        # everything else
+```
+
+## Engine commands (UCI)
+
+`./tce` speaks UCI, the language of chess apps. These commands also work when you type them:
 
 1. **uci command**
    ```
@@ -75,8 +109,8 @@ TOTO
    go infinite
    ```
 7. **stop and quit commands** also work during a search
-8. **d command** shows the board (not a part of UCI). Other commands print nothing or text only,
-   so use a chess GUI to play on a real board
+8. **d command** shows the board (not a part of UCI). To play on a real
+   board use `./toto`
    ```
    position startpos moves e2e4
    d

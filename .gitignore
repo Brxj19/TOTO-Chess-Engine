@@ -9,6 +9,7 @@ __pycache__/
 # Native build outputs
 *.o
 tce
+/toto
 tools/nnue_train/check_tcennue_loader
 tools/nnue_train/check_tcennue_inference
 tools/nnue_train/test_vectors/inference_improved*_sample.json
