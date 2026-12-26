@@ -33,7 +33,8 @@ enum class Images
 {
     none,
     kitty, // kitty, Ghostty and others: images are sent once and then placed above the text
-    iterm, // iTerm2 and WezTerm: an image takes the place of the characters under it
+    iterm, // iTerm2, WezTerm and VS Code: an image takes the place of the characters under it
+    sixel, // foot, xterm, Windows Terminal and others: drawn over the characters, until those are written again
 };
 
 // A grid of characters. Every character used by the app is one column wide;
@@ -56,8 +57,8 @@ public:
     void remove_pieces(Area area); // those that touch the area
     void start_frame() { pieces_.clear(); }
 
-    // Which kind of images to use, and width / height of one character
-    void set_images(Images images, double cell_shape);
+    // Which kind of images to use, and the size of one character in dots
+    void set_images(Images images, double cell_width, double cell_height);
 
     // Sends only what changed since the last call
     void show(int fd, bool true_color);
@@ -89,11 +90,12 @@ private:
     };
     void show_kitty_pieces(std::string &out);
     void show_iterm_pieces(std::string &out);
+    void show_sixel_pieces(std::string &out);
 
     int width_ = 0, height_ = 0;
     std::vector<Cell> cells_, shown_;
     Images images_ = Images::none;
-    double cell_shape_ = 0.5;
+    double cell_width_ = 10, cell_height_ = 20;
     std::vector<Piece> pieces_, shown_pieces_;
     std::string sent_; // pieces whose image the terminal already has
     double sent_shape_ = 0;
@@ -120,10 +122,11 @@ enum Key : uint32_t
 
 struct Event
 {
-    enum Kind { key, paste, click, move, wheel, resize, hang_up, kitty_images } kind = key;
+    enum Kind { key, paste, click, move, wheel, resize, hang_up, kitty_images, abilities, cell_size } kind = key;
     uint32_t code = key_none; // for keys: a Key or a character
     bool ctrl = false;
-    int x = 0, y = 0;         // for the mouse
+    int x = 0, y = 0;         // for the mouse; width and height for cell_size
+    bool sixel = false;       // for abilities, the terminal's answer to "what can you do?"
     int direction = 0;        // wheel: -1 up, 1 down
     std::string text;         // pasted text
 };
@@ -154,7 +157,9 @@ public:
 
     bool true_color() const { return true_color_; }
     Images images() const { return images_; }
-    void size(int *width, int *height, double *cell_shape) const;
+    // VS Code can show images, but only when its user turned them on
+    bool images_turned_off() const { return in_vscode_ && answered_ && images_ == Images::none; }
+    void size(int *width, int *height, double *cell_width, double *cell_height) const;
 
     // Waits for keys, the mouse, a signal or data on extra_fd (then *extra_ready is set).
     // A negative timeout waits forever.
@@ -165,4 +170,6 @@ private:
     KeyReader reader_;
     bool true_color_ = true;
     Images images_ = Images::none;
+    bool in_vscode_ = false, asked_ = false, answered_ = false;
+    int cell_width_ = 0, cell_height_ = 0; // as the terminal told us
 };

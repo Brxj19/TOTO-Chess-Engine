@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <unistd.h>
 #include <errno.h>
 #ifdef WIN64
@@ -3620,6 +3621,37 @@ const int full_depth_moves = 4;
 // depth limit to consider reduction
 const int reduction_limit = 3;
 
+// how many plies less to search a late quiet move [depth][moves searched before it]
+int late_move_reductions[max_ply + 1][64];
+
+// init late move reductions
+void init_late_move_reductions()
+{
+    // the deeper the search and the later the move, the less likely it is to matter
+    for (int depth = 1; depth <= max_ply; depth++)
+        for (int count = 1; count < 64; count++)
+            late_move_reductions[depth][count] = (int)(0.75 + log(depth) * log(count) / 2.25);
+}
+
+// get reduction for a late quiet move (at least 1 ply)
+static inline int get_late_move_reduction(int depth, int count, int pv_node, int is_killer, int history)
+{
+    // check extensions may exceed the table
+    int reduction = late_move_reductions[(depth > max_ply) ? max_ply : depth][(count > 63) ? 63 : count];
+    
+    // the main line has to be exact, and killers were good moves in similar positions
+    if (pv_node) reduction--;
+    if (is_killer) reduction--;
+    
+    // up to 2 plies less for moves that did well elsewhere in this search, up to 2 more for bad ones
+    reduction -= history / (max_history / 2);
+    
+    // leave at least one ply before quiescence search
+    if (reduction > depth - 2) reduction = depth - 2;
+    
+    return (reduction < 1) ? 1 : reduction;
+}
+
 // first legal move of the side to move (0 on checkmate or stalemate)
 static int first_legal_move()
 {
@@ -3640,17 +3672,13 @@ static int first_legal_move()
     return 0;
 }
 
-// give a history bonus to a quiet move
+// raise (bonus > 0) or lower (bonus < 0) the history score of a quiet move
 static inline void add_history(int move, int bonus)
 {
     int *history = &history_moves[get_move_piece(move)][get_move_target(move)];
-    *history += bonus;
     
-    // halve all the scores, so their order stays the same
-    if (*history > max_history)
-        for (int piece = P; piece <= k; piece++)
-            for (int square = 0; square < 64; square++)
-                history_moves[piece][square] /= 2;
+    // the closer to the limit, the smaller the change, so scores stay within +-max_history
+    *history += bonus - *history * abs(bonus) / max_history;
 }
 
 // side to move has something else than pawns and king
@@ -3849,6 +3877,10 @@ static inline int negamax(int alpha, int beta, int depth)
     // number of moves searched in a move list
     int moves_searched = 0;
     
+    // quiet moves searched so far
+    int quiet_moves[256];
+    int quiets_searched = 0;
+    
     // loop over moves within a movelist
     for (int count = 0; count < move_list->count; count++)
     {
@@ -3894,8 +3926,16 @@ static inline int negamax(int alpha, int beta, int depth)
                 get_move_capture(move_list->moves[count]) == 0 &&
                 get_move_promoted(move_list->moves[count]) == 0
               )
+            {
+                // "ply" already belongs to the position after the move
+                int is_killer = move_list->moves[count] == killer_moves[0][ply - 1] ||
+                                move_list->moves[count] == killer_moves[1][ply - 1];
+                
+                int history = history_moves[get_move_piece(move_list->moves[count])][get_move_target(move_list->moves[count])];
+                
                 // search current move with reduced depth:
-                score = -negamax(-alpha - 1, -alpha, depth - 2);
+                score = -negamax(-alpha - 1, -alpha, depth - 1 - get_late_move_reduction(depth, moves_searched, pv_node, is_killer, history));
+            }
             
             // hack to ensure that full-depth search is done
             else score = alpha + 1;
@@ -3947,11 +3987,6 @@ static inline int negamax(int alpha, int beta, int depth)
             // store best move (for TT)
             best_move = move_list->moves[count];
         
-            // on quiet moves
-            if (get_move_capture(move_list->moves[count]) == 0)
-                // store history moves
-                add_history(move_list->moves[count], depth);
-            
             // PV node (position)
             alpha = score;
             
@@ -3978,12 +4013,23 @@ static inline int negamax(int alpha, int beta, int depth)
                     // store killer moves
                     killer_moves[1][ply] = killer_moves[0][ply];
                     killer_moves[0][ply] = move_list->moves[count];
+                    
+                    // this move was good, the quiet moves tried before it were not
+                    int bonus = (depth < 20) ? depth * depth : 400;
+                    add_history(move_list->moves[count], bonus);
+                    
+                    for (int quiet = 0; quiet < quiets_searched; quiet++)
+                        add_history(quiet_moves[quiet], -bonus);
                 }
                 
                 // node (position) fails high
                 return beta;
             }            
         }
+        
+        // remember quiet moves, in case a later move turns out to be better
+        if (get_move_capture(move_list->moves[count]) == 0)
+            quiet_moves[quiets_searched++] = move_list->moves[count];
     }
     
     // we don't have any legal moves to make in the current postion
@@ -4705,6 +4751,9 @@ void init_all(const char *engine_path)
     
     // init random keys for hashing purposes
     init_random_keys();
+    
+    // init late move reductions
+    init_late_move_reductions();
     
     // init hash table with default 64 MB
     init_hash_table(64);
