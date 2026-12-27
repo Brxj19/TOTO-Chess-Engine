@@ -6,6 +6,32 @@ The TCE-owned NNUE backend is integrated and stable enough to play games, but th
 
 The main observed weakness is material and tactical blindness. One concrete example was allowing `Qxf6` followed by `Nxf6`, where the model did not punish queen loss strongly enough.
 
+## Training From Self-Play
+
+The engine can create its own training data. The scores come from the evaluation it uses at that time, so with the
+default network the new one learns from Stockfish's.
+
+```sh
+python3 tools/nnue_train/generate_selfplay.py --output data/selfplay.csv --positions 400000 --nodes 3000
+python3 tools/nnue_train/build_features.py --input data/selfplay.csv --output data/selfplay.npz --clamp-cp 2000
+python3 tools/nnue_train/train_tce_nnue.py --data data/selfplay.npz --output-dir data/run --epochs 12 --batch-size 1024
+python3 tools/nnue_train/export_tcennue.py --checkpoint data/run/checkpoints/best.pt --output data/run/net.tcennue
+```
+
+`--add-mirrors` is not needed: the network sees a position and its color-swapped mirror as the same input.
+
+A trial on 2026-12-27 with 400,000 positions (about 15 minutes of self-play and 5 minutes of training on 4 cores).
+All matches had 100 games and 20,000 nodes per move:
+
+| Training | Validation error (cp) | Against counting material | Against the Stockfish network |
+| --- | --- | --- | --- |
+| Before: separate weights for each king square, centipawn loss | 183 | not measured | not measured |
+| `--shared-features` | 160 | +44 =8 -48 | +1 =6 -93 |
+| `--shared-features`, `--loss win-rate` (now the default) | 158 | +52 =10 -38 | +0 =8 -92 |
+
+The second network beat the first by +98 =0 -2. The error on positions the network has seen is much smaller (97 cp), so
+more positions are the next step.
+
 ## Why Opening Suites Matter
 
 The Cute Chess match repeated very similar games because no opening suite or book was used. Deterministic engines starting from the same position often choose the same moves, so repeated games do not give enough variety.

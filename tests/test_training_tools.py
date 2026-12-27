@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Tests of the NNUE training tools. The PGN test needs python-chess and tqdm."""
 
+import csv
 import importlib.util
 import io
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent / "tools" / "nnue_train"
+ENGINE = Path(os.environ.get("TCE_ENGINE", TOOLS.parents[1] / "tce")).resolve()
 
 
 def load(path):
@@ -63,6 +68,48 @@ class BlunderWindows(unittest.TestCase):
         self.assertTrue(self.fens(["+0.10", "-0.10", "-6.00", "+6.10"]))
         # the advantage changes sides, its size stays the same
         self.assertTrue(self.fens(["+4.00", "-4.00", "-4.00", "+4.00"]))
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("chess"),
+                     "needs PyTorch and python-chess")
+class SharedFeatures(unittest.TestCase):
+    def test_exported_weights_give_the_same_output(self):
+        import torch
+
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.remove, str(TOOLS))
+        from tce_nnue_train.model import TceNnueModel
+
+        trained = TceNnueModel(half_dim=8, shared_features=True)
+        exported = TceNnueModel(half_dim=8)
+        exported.load_state_dict(trained.exported_state_dict())
+        features = torch.tensor([5, 900, 49151, 768, 12345])
+        offsets = torch.tensor([0, 2, 5])
+        batch = (features, offsets, features.flip(0), offsets, torch.tensor([0, 1]))
+        torch.testing.assert_close(trained(*batch), exported(*batch))
+
+
+@unittest.skipUnless(importlib.util.find_spec("chess"), "needs python-chess")
+@unittest.skipUnless(ENGINE.exists(), "needs the engine, run make first")
+class SelfPlay(unittest.TestCase):
+    def test_saves_quiet_labelled_positions(self):
+        import chess
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "positions.csv"
+            subprocess.run([sys.executable, TOOLS / "generate_selfplay.py", "--engine", ENGINE, "--output", output,
+                            "--positions", "40", "--nodes", "200", "--workers", "1"],
+                           cwd=ENGINE.parent, check=True, capture_output=True, timeout=60)
+            with output.open(newline="") as csv_file:
+                rows = list(csv.DictReader(csv_file))
+        self.assertEqual(len(rows), 40)
+        for row in rows:
+            board = chess.Board(row["fen"])
+            move = chess.Move.from_uci(row["best_move"])
+            self.assertTrue(board.is_valid())
+            self.assertIn(move, board.legal_moves)
+            self.assertFalse(board.is_check() or board.is_capture(move))
+            self.assertLess(abs(int(row["eval_cp"])), 30001)
 
 
 if __name__ == "__main__":
