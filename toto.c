@@ -301,7 +301,7 @@ int movestogo = 30;
 // UCI "movetime" command time counter
 int movetime = -1;
 
-// time to spend on the current move (ms)
+// most time to spend on the current move (ms)
 int ttime = -1;
 
 // UCI "inc" command's time increment holder
@@ -315,6 +315,12 @@ long long stoptime = 0;
 
 // variable to flag time control availability
 int timeset = 0;
+
+// time after which a clear best move is played without another iteration (ms), 0 if the whole time may be used
+int softtime = 0;
+
+// nodes spent on the best root move of the current iteration
+U64 root_best_nodes;
 
 // variable to flag when the time is up
 int stopped = 0;
@@ -3884,6 +3890,9 @@ static inline int negamax(int alpha, int beta, int depth)
     // loop over moves within a movelist
     for (int count = 0; count < move_list->count; count++)
     {
+        // nodes searched before this move
+        U64 nodes_before = nodes;
+        
         // preserve board state
         copy_board();
         
@@ -3986,6 +3995,10 @@ static inline int negamax(int alpha, int beta, int depth)
             
             // store best move (for TT)
             best_move = move_list->moves[count];
+            
+            // the time management wants to know how much work went into it
+            if (ply == 0)
+                root_best_nodes = nodes - nodes_before;
         
             // PV node (position)
             alpha = score;
@@ -4053,6 +4066,43 @@ static inline int negamax(int alpha, int beta, int depth)
     return alpha;
 }
 
+// number of legal moves in the current position
+static int count_legal_moves()
+{
+    moves move_list[1];
+    int legal_moves = 0;
+    
+    generate_moves(move_list);
+    
+    for (int count = 0; count < move_list->count; count++)
+    {
+        copy_board();
+        
+        if (make_move(move_list->moves[count], all_moves))
+        {
+            legal_moves++;
+            take_back();
+        }
+    }
+    
+    return legal_moves;
+}
+
+// share of the planned time this move deserves, judged after a finished iteration
+static double get_time_factor(int stable_iterations, int score_drop, double best_move_share)
+{
+    // a best move that keeps changing needs more time, one that never changes needs less
+    static const double stability[] = { 1.6, 1.25, 1.0, 0.85, 0.75 };
+    double factor = stability[stable_iterations < 4 ? stable_iterations : 4];
+    
+    // the position got worse than it looked: search for something better
+    if (score_drop > 0)
+        factor *= 1.0 + (score_drop < 60 ? score_drop : 60) / 100.0;
+    
+    // little work on the other moves means that they were refuted quickly
+    return factor * (1.6 - best_move_share);
+}
+
 // search position for the best move
 void search_position(int depth)
 {
@@ -4081,6 +4131,15 @@ void search_position(int depth)
     // define initial alpha beta bounds
     int alpha = -infinity;
     int beta = infinity;
+    
+    // what the time management remembers of the iterations before
+    int last_best_move = 0;
+    int last_score = 0;
+    int stable_iterations = 0;
+    
+    // a forced move needs no thinking
+    if (softtime && count_legal_moves() == 1)
+        depth = 1;
  
     // iterative deepening
     for (int current_depth = 1; current_depth <= depth; current_depth++)
@@ -4097,6 +4156,10 @@ void search_position(int depth)
         
         // let communicate() know which iteration is running
         root_depth = current_depth;
+        
+        // nodes spent before this iteration
+        U64 nodes_before = nodes;
+        root_best_nodes = 0;
         
         while (1)
         {
@@ -4151,6 +4214,21 @@ void search_position(int depth)
             // print new line
             printf("\n");
         }
+        
+        // playing on the clock: is another iteration worth its time?
+        if (softtime && current_depth > 1)
+        {
+            stable_iterations = (pv_table[0][0] == last_best_move) ? stable_iterations + 1 : 0;
+            
+            double best_move_share = (double)root_best_nodes / (nodes - nodes_before + 1);
+            double factor = get_time_factor(stable_iterations, last_score - score, best_move_share);
+            
+            if (get_time_ms() - starttime >= softtime * factor)
+                break;
+        }
+        
+        last_best_move = pv_table[0][0];
+        last_score = score;
     }
 
     // "go infinite" ends only on "stop", even if there's nothing left to search
@@ -4371,6 +4449,7 @@ void reset_time_control()
     starttime = 0;
     stoptime = 0;
     timeset = 0;
+    softtime = 0;
     stopped = 0;
 }
 
@@ -4389,6 +4468,26 @@ static char *find_go_parameter(char *command, const char *name)
     }
     
     return NULL;
+}
+
+// plan the time for one move from the time left on the clock (ms)
+static void set_clock_time(int time_left, int move_overhead)
+{
+    // the increment is added after the move, so it can't be spent in advance
+    int usable = time_left - move_overhead;
+    
+    // number of moves the time has to last for
+    int moves_left = movestogo < 1 ? 30 : movestogo;
+    
+    // planned time, and the most a difficult move may take
+    double planned = (double)usable / moves_left + inc * 0.8;
+    double most = moves_left == 1 ? usable : usable * 0.4;
+    
+    ttime = planned * 4.0 < most ? planned * 4.0 : most;
+    
+    // an iteration takes about as long as all before it, so stop well before the planned time is over
+    softtime = planned * 0.6 < ttime ? planned * 0.6 : ttime;
+    if (softtime < 1) softtime = 1;
 }
 
 // parse UCI command "go"
@@ -4454,16 +4553,7 @@ void parse_go(char *command)
         // flag we're playing with time control
         timeset = 1;
         
-        int time_left = atoi(argument);
-        
-        // number of moves the time has to last for
-        if (movestogo < 1) movestogo = 30;
-        
-        // share of the remaining time, with lag compensation
-        ttime = time_left / movestogo + inc - move_overhead;
-        
-        // increment is added after the move, so it can't be spent in advance
-        if (ttime > time_left - move_overhead) ttime = time_left - move_overhead;
+        set_clock_time(atoi(argument), move_overhead);
     }
     
     if (timeset)
