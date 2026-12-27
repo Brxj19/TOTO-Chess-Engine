@@ -93,6 +93,8 @@ full screen app for the terminal. Add `tce` as an engine there.
    go nodes 100000
    go infinite
    ```
+   With `wtime` and `btime`, a difficult move gets up to four times the planned
+   time. A clear move gets less, and a forced one is played at once.
 7. **stop and quit commands** also work during a search
 8. **d command** shows the board (not a part of UCI). To play a game
    use `./toto play`

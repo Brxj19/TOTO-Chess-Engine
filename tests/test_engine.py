@@ -282,6 +282,38 @@ class TimeControl(EngineTestCase):
             with self.subTest(arguments=arguments):
                 self.assertLess(self.search_time(arguments), limit + TIME_ALLOWANCE)
 
+    def test_a_forced_move_is_played_at_once(self):
+        # Kxg2 is the only legal move
+        self.engine.send("position fen 7k/8/8/8/8/8/6q1/7K w - - 0 1")
+        start = time.monotonic()
+        move, _ = self.engine.go("wtime 600000 btime 600000")
+        self.assertEqual(move, "h1g2")
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_a_clear_move_takes_less_time_than_an_open_position(self):
+        clock = "wtime 30000 btime 30000"
+        # The queen can be taken for nothing
+        self.engine.send("position fen 4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1")
+        start = time.monotonic()
+        move, _ = self.engine.go(clock)
+        clear = time.monotonic() - start
+        self.assertEqual(move, "e4d5")
+        self.assertLess(clear, self.search_time(clock))
+
+    def test_the_clock_lasts_for_a_whole_game(self):
+        left = 2.0
+        moves = []
+        for _ in range(60):
+            self.engine.send("position startpos moves " + " ".join(moves) if moves else "position startpos")
+            start = time.monotonic()
+            milliseconds = int(left * 1000)
+            move, _ = self.engine.go(f"wtime {milliseconds} btime {milliseconds}")
+            left -= time.monotonic() - start
+            self.assertGreater(left, 0)
+            if move == "(none)":
+                break
+            moves.append(move)
+
     def test_node_limit(self):
         self.assertLess(self.search_time("nodes 20000"), 10)
 
