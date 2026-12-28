@@ -80,13 +80,14 @@ class SharedFeatures(unittest.TestCase):
         self.addCleanup(sys.path.remove, str(TOOLS))
         from tce_nnue_train.model import TceNnueModel
 
-        trained = TceNnueModel(half_dim=8, shared_features=True)
-        exported = TceNnueModel(half_dim=8)
-        exported.load_state_dict(trained.exported_state_dict())
-        features = torch.tensor([5, 900, 49151, 768, 12345])
-        offsets = torch.tensor([0, 2, 5])
-        batch = (features, offsets, features.flip(0), offsets, torch.tensor([0, 1]))
-        torch.testing.assert_close(trained(*batch), exported(*batch))
+        for clipped in (False, True):
+            trained = TceNnueModel(half_dim=8, shared_features=True, clipped_accumulator=clipped)
+            exported = TceNnueModel(half_dim=8, clipped_accumulator=clipped)
+            exported.load_state_dict(trained.exported_state_dict())
+            features = torch.tensor([5, 900, 49151, 768, 12345])
+            offsets = torch.tensor([0, 2, 5])
+            batch = (features, offsets, features.flip(0), offsets, torch.tensor([0, 1]))
+            torch.testing.assert_close(trained(*batch), exported(*batch))
 
 
 @unittest.skipUnless(importlib.util.find_spec("chess"), "needs python-chess")
@@ -125,8 +126,8 @@ class PackedPositions(unittest.TestCase):
         ("4k3/8/8/3pP3/8/8/8/4K3 w - d6", "e5d6 e8d7", 30, 50, None),      # en passant
         ("4k3/P7/8/8/8/8/8/4K3 w - -", "a7a8q e8e7", 30, 900, None),       # a promotion
         ("4k3/8/8/8/8/8/8/4K2R w K -", "e1h1 e8e7", 30, 600, None),        # castling
-        ("4k3/8/8/8/8/8/8/R3K2R w - -", "a1a7 e8f8", 30, None, 2),
-        ("4k3/8/8/8/8/8/8/3QK3 w - -", "d1d4 e8e7", 30, 5000, None),       # decided
+        ("4k3/8/8/8/8/8/8/R3K2R w - -", "a1b1 e8f8", 30, None, 2),           # a mate counts as the highest score
+        ("4k3/8/8/8/8/8/8/3QK3 w - -", "d1d4 e8e7", 30, 5000, None),       # so does a very high score
         ("4k3/8/8/8/8/8/8/4K1N1 w - -", "g1f3 e8e7", 5, 10, None),         # not searched deeply
     ]
 
@@ -146,8 +147,8 @@ class PackedPositions(unittest.TestCase):
 
     def test_keeps_quiet_positions_with_the_best_line(self):
         positions = self.pack()
-        self.assertEqual(positions.scores.tolist(), [600, 610])
-        self.assertEqual(positions.black_to_move.tolist(), [0, 1])
+        self.assertEqual(positions.scores.tolist(), [600, 610, 2000, 2000])
+        self.assertEqual(positions.black_to_move.tolist(), [0, 1, 0, 0])
 
     def test_scores_from_the_wrong_side_are_noticed(self):
         import numpy as np
@@ -171,12 +172,14 @@ class PackedPositions(unittest.TestCase):
         import train_packed
         from tce_nnue_train.features import extract_features
 
-        white, black, starts = train_packed.features_of(torch.from_numpy(self.pack().boards))
-        for number, fen in enumerate((self.ROWS[0][0], self.ROWS[3][0])):
-            expected = extract_features(chess.Board(fen + " 0 1"))
-            part = slice(starts[number], starts[number + 1])
-            self.assertEqual(sorted(white[part].tolist()), sorted(expected.white))
-            self.assertEqual(sorted(black[part].tolist()), sorted(expected.black))
+        boards = torch.from_numpy(self.pack().boards)
+        for with_kings in (False, True):
+            white, black, starts = train_packed.features_of(boards, with_kings)
+            for number, fen in enumerate((self.ROWS[0][0], self.ROWS[3][0])):
+                expected = extract_features(chess.Board(fen + " 0 1"), include_kings=with_kings)
+                part = slice(starts[number], starts[number + 1])
+                self.assertEqual(sorted(white[part].tolist()), sorted(expected.white))
+                self.assertEqual(sorted(black[part].tolist()), sorted(expected.black))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "needs PyTorch")
     def test_training_goes_on_after_an_interruption(self):
@@ -206,7 +209,7 @@ class PackedPositions(unittest.TestCase):
                     stopped = subprocess.run([command[0], stop, *command[1:], *output], capture_output=True)
                     self.assertEqual(stopped.returncode, 7, stopped.stderr)
                 done = subprocess.run([*command, *output], capture_output=True, text=True, check=True)
-                self.assertEqual("Going on after batch 8 of 16" in done.stdout, interrupted)
+                self.assertEqual("Going on after batch 8 of 36" in done.stdout, interrupted)
                 saved = torch.load(Path(folder) / name / "network.pt", weights_only=True)
                 weights.append(saved["model_state_dict"])
         for key, value in weights[0].items():

@@ -8,7 +8,6 @@
 /* 0 is an empty square, then white P N B R Q K = 1..6 and black = 7..12 */
 #define WHITE_KING 6
 #define BLACK_KING 12
-#define SKIPPED_SCORE INT32_MIN
 
 static int piece_code(char letter)
 {
@@ -77,7 +76,7 @@ static int is_quiet(const uint8_t board[64], const char *line, int length)
 }
 
 /* Rows of one position follow each other. The deepest search counts, and its best line.
-   scores: from White's view, SKIPPED_SCORE for a mate.
+   scores: from White's view, a mate as a score above all others. Scores beyond max_score become max_score.
    Returns the number of records written: 32 bytes of board, and a score from the side to move. */
 int64_t pack_positions(
     int64_t rows,
@@ -94,6 +93,7 @@ int64_t pack_positions(
         int length = (int)(fen_offsets[row + 1] - fen_offsets[row]);
         uint8_t board[64], black;
         int64_t end = row + 1, best = -1, first = row;
+        int score;
 
         while (end < rows && fen_offsets[end + 1] - fen_offsets[end] == length &&
                !memcmp(fen_text + fen_offsets[end], fen, (size_t)length))
@@ -105,20 +105,24 @@ int64_t pack_positions(
         for (int64_t i = first; i < end; i++) {
             if (best < 0 || depths[i] > depths[best]) {
                 best = i;
-            } else if (depths[i] == depths[best] && scores[best] != SKIPPED_SCORE &&
-                       (scores[i] == SKIPPED_SCORE ||
-                        (black ? scores[i] < scores[best] : scores[i] > scores[best]))) {
+            } else if (depths[i] == depths[best] &&
+                       (black ? scores[i] < scores[best] : scores[i] > scores[best])) {
                 best = i;
             }
         }
-        if (depths[best] < min_depth || scores[best] == SKIPPED_SCORE || abs(scores[best]) > max_score ||
+        if (depths[best] < min_depth ||
             !is_quiet(board, line_text + line_offsets[best],
                       (int)(line_offsets[best + 1] - line_offsets[best])))
             continue;
 
         for (int i = 0; i < 32; i++)
             out_boards[written * 32 + i] = (uint8_t)(board[2 * i] | board[2 * i + 1] << 4);
-        out_scores[written] = (int16_t)(black ? -scores[best] : scores[best]);
+        score = black ? -scores[best] : scores[best];
+        if (score > max_score)
+            score = max_score;
+        if (score < -max_score)
+            score = -max_score;
+        out_scores[written] = (int16_t)score;
         out_black_to_move[written] = black;
         written++;
     }

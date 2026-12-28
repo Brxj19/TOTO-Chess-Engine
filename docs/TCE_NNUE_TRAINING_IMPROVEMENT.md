@@ -37,7 +37,7 @@ more positions are the next step.
 `notebooks/train_network.ipynb` does the whole job on Google Colab:
 [open it there](https://colab.research.google.com/github/Brxj19/TOTO-Chess-Engine/blob/main/notebooks/train_network.ipynb),
 choose a T4 GPU and run all cells. It takes positions from Lichess's free collection (416 million, scored by Stockfish),
-packs them, trains, and saves `toto.tcennue` in Google Drive. After a disconnect it goes on from the last save.
+packs them, trains, and saves two networks in Google Drive. After a disconnect it goes on from the last save.
 
 The two steps also work on their own:
 
@@ -46,8 +46,27 @@ python3 tools/nnue_train/packed_positions.py --input data_0000.parquet --output-
 python3 tools/nnue_train/train_packed.py --data data/packed/*.npz --output-dir data/run
 ```
 
-`packed_positions.py` keeps quiet positions only: no mates, no captures or promotions as best move, no scores above 20
-pawns, and at least depth 16. It stops when the scores do not fit the pieces on the board.
+`packed_positions.py` keeps quiet positions only: no captures or promotions as best move, and at least depth 16. Mates
+and very high scores count as 20 pawns. It stops when the scores do not fit the pieces on the board.
+
+The first run on 2026-12-28 used 110 million positions, 25 minutes on a T4 and less than 1 compute unit. Matches with
+20,000 nodes per move:
+
+| Opponent | Result |
+| --- | --- |
+| Counting material | +53 =3 -4 |
+| The trial network with 400,000 positions | +52 =1 -7 |
+| The Stockfish network | +7 =5 -88 |
+| The Stockfish network, with all scores multiplied by 2.4 | +14 =9 -77 |
+
+So `train_packed.py` now multiplies Lichess's scores by 2.4: today's Stockfish calls 100 what TOTO's search, made for an
+older one, knows as about 240. The first run also left out mates and decided positions, so it scored a queen against a
+king as only about 6 pawns.
+
+There is also a second design, `--design clipped` (format version 2): 256 values for each side instead of 128, each
+limited to 0..1 like the other neurons, and the kings are features. The engine reads both. With only 400,000 positions it
+predicted scores of new games better (error 0.0228 against 0.0247) but did not play better than `plain`: +12 =7 -21. So
+the notebook trains both, to compare them with much more data.
 
 ## Why Opening Suites Matter
 

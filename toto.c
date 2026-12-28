@@ -2770,6 +2770,7 @@ static int build_tce_nnue_features(
     int black_king_square = -1;
     int wcount = 0;
     int bcount = 0;
+    int with_kings = tce_nnue_wants_kings();
 
     if (!white_features || !black_features || !white_count || !black_count)
         return 1;
@@ -2787,7 +2788,7 @@ static int build_tce_nnue_features(
 
     for (int bb_piece = P; bb_piece <= k; bb_piece++)
     {
-        if (bb_piece == K || bb_piece == k)
+        if (!with_kings && (bb_piece == K || bb_piece == k))
             continue;
 
         bitboard = bitboards[bb_piece];

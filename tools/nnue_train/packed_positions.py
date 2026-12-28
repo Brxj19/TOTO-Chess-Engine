@@ -18,7 +18,7 @@ import numpy as np
 
 SOURCE = Path(__file__).resolve().parent / "pack_positions.c"
 COLUMNS = ["fen", "line", "depth", "cp", "mate"]
-SKIPPED_SCORE = np.iinfo(np.int32).min
+MATE_SCORE = 30_000
 PIECE_VALUES = np.array([0, 1, 3, 3, 5, 9, 0, -1, -3, -3, -5, -9, 0, 0, 0, 0], dtype=np.int64)
 ROWS_AT_ONCE = 4_000_000
 
@@ -52,23 +52,11 @@ class PackedPositions:
             np.concatenate([part.black_to_move for part in parts]),
         )
 
-    @classmethod
-    def load_all(cls, paths: list[Path]) -> "PackedPositions":
-        """Reads many files without ever holding the positions twice, for computers with little memory."""
-        sizes = []
-        for path in paths:
-            with np.load(path) as data:
-                sizes.append(len(data["scores"]))
-        total = sum(sizes)
-        joined = cls(np.empty((total, 32), np.uint8), np.empty(total, np.int16), np.empty(total, np.uint8))
-        end = 0
-        for path, size in zip(paths, sizes):
-            part = cls.load(path)
-            rows = slice(end, end + size)
-            joined.boards[rows], joined.scores[rows] = part.boards, part.scores
-            joined.black_to_move[rows] = part.black_to_move
-            end += size
-        return joined
+
+def packed_size(path: Path) -> int:
+    """The number of positions in a file."""
+    with np.load(path) as data:
+        return len(data["scores"])
 
 
 def load_library() -> ctypes.CDLL:
@@ -102,8 +90,10 @@ def pack_table(library: ctypes.CDLL, table, min_depth: int, max_score: int) -> P
     fen_text, fen_starts = text_buffers(table["fen"])
     line_text, line_starts = text_buffers(table["line"])
     depths = np.ascontiguousarray(table["depth"].cast(pa.int32()).to_numpy())
-    scores = np.array(table["cp"].cast(pa.int32()).fill_null(int(SKIPPED_SCORE)).to_numpy(), dtype=np.int32)
-    scores[~table["mate"].is_null().to_numpy()] = SKIPPED_SCORE
+    scores = np.array(table["cp"].cast(pa.int32()).fill_null(0).to_numpy(), dtype=np.int32)
+    mates = table["mate"].cast(pa.int32()).fill_null(0).to_numpy()
+    # Every mate counts the same; who gives it is what matters here
+    scores = np.ascontiguousarray(np.where(mates != 0, np.sign(mates) * MATE_SCORE, scores).astype(np.int32))
 
     boards = np.empty((rows, 32), dtype=np.uint8)
     packed_scores = np.empty(rows, dtype=np.int16)
@@ -161,7 +151,7 @@ def main() -> None:
     parser.add_argument("--input", required=True, nargs="+", type=Path, help="Parquet files.")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--min-depth", type=int, default=16, help="Leave out positions searched less deeply.")
-    parser.add_argument("--max-score", type=int, default=2000, help="Leave out decided positions (centipawns).")
+    parser.add_argument("--max-score", type=int, default=2000, help="Higher scores and mates become this score (centipawns).")
     args = parser.parse_args()
 
     library = load_library()

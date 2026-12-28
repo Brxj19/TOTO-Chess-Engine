@@ -18,14 +18,18 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from packed_positions import PackedPositions  # noqa: E402
+from packed_positions import PackedPositions, packed_size  # noqa: E402
 from tce_nnue_train.model import TceNnueModel  # noqa: E402
 from tce_nnue_train.train import resolve_device  # noqa: E402
 
 TARGET_SCALE = 1000.0
+# Lichess's Stockfish calls 100 what the engine's search, made for an older Stockfish, knows as about 240
+SCORE_FACTOR = 2.4
 # centipawns that turn an even game into about 73% of the points
 WIN_RATE_CP = 400.0
 WHITE_KING, BLACK_KING = 6, 12
+# Values for each side, and neurons in the first layer
+DESIGNS = {"clipped": (256, 32), "plain": (128, 64)}
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,21 +39,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=float, default=10, help="How often each position is used.")
     parser.add_argument("--batch-size", type=int, default=16384)
     parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--half-dim", type=int, default=128)
+    parser.add_argument("--design", choices=DESIGNS, default="clipped",
+                        help="clipped: file format version 2, wide. plain: version 1, half as wide.")
+    parser.add_argument("--half-dim", type=int, default=None, help="Default: that of the design.")
+    parser.add_argument("--hidden1-dim", type=int, default=None, help="Default: that of the design.")
+    parser.add_argument("--score-factor", type=float, default=SCORE_FACTOR, 
+                        help="From the scores in the data to the engine's.")
     parser.add_argument("--validation", type=int, default=200_000, help="Positions kept back to measure the error.")
     parser.add_argument("--save-every", type=int, default=2000, help="Batches between two saves.")
     parser.add_argument("--max-positions", type=int, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=1)
-    return parser.parse_args()
+    args = parser.parse_args()
+    half_dim, hidden1_dim = DESIGNS[args.design]
+    args.half_dim = args.half_dim or half_dim
+    args.hidden1_dim = args.hidden1_dim or hidden1_dim
+    return args
 
 
-def features_of(boards: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def features_of(boards: torch.Tensor, with_kings: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The features of build_features.py for whole batches: for White, for Black, and where each board starts."""
     squares = torch.stack((boards & 15, boards >> 4), dim=2).flatten(1).long()
     white_king = (squares == WHITE_KING).int().argmax(dim=1)
     black_king = (squares == BLACK_KING).int().argmax(dim=1) ^ 63
-    is_piece = (squares != 0) & (squares != WHITE_KING) & (squares != BLACK_KING)
+    is_piece = squares != 0
+    if not with_kings:
+        is_piece &= (squares != WHITE_KING) & (squares != BLACK_KING)
     row, square = is_piece.nonzero(as_tuple=True)
     piece = squares[row, square] - 1
     white = (white_king[row] * 12 + piece) * 64 + square
@@ -59,21 +74,34 @@ def features_of(boards: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch
 
 
 class Positions:
-    """Positions in the memory of the device."""
+    """Positions in the memory of the device, loaded file by file because the computer may have less."""
 
-    def __init__(self, packed: PackedPositions, device: torch.device) -> None:
-        self.boards = torch.from_numpy(packed.boards).to(device)
-        self.scores = torch.from_numpy(packed.scores).to(device)
-        self.black_to_move = torch.from_numpy(packed.black_to_move).to(device)
+    def __init__(self, paths: list[Path], limit: int | None, score_factor: float, device: torch.device) -> None:
+        sizes = [packed_size(path) for path in paths]
+        total = min(sum(sizes), limit or sum(sizes))
+        self.score_factor = score_factor
+        self.boards = torch.empty((total, 32), dtype=torch.uint8, device=device)
+        self.scores = torch.empty(total, dtype=torch.int16, device=device)
+        self.black_to_move = torch.empty(total, dtype=torch.uint8, device=device)
+        end = 0
+        for path in paths:
+            packed = PackedPositions.load(path)
+            count = min(len(packed), total - end)
+            rows = slice(end, end + count)
+            self.boards[rows] = torch.from_numpy(packed.boards[:count]).to(device)
+            self.scores[rows] = torch.from_numpy(packed.scores[:count]).to(device)
+            self.black_to_move[rows] = torch.from_numpy(packed.black_to_move[:count]).to(device)
+            end += count
 
     def __len__(self) -> int:
         return len(self.scores)
 
     def loss(self, model: TceNnueModel, rows: torch.Tensor) -> torch.Tensor:
         """Squared error of the expected result, so that an error counts most in an even position."""
-        white, black, starts = features_of(self.boards[rows])
+        rows = rows.long()
+        white, black, starts = features_of(self.boards[rows], model.clipped_accumulator)
         output = model(white, starts, black, starts, self.black_to_move[rows].long())
-        expected = torch.sigmoid(self.scores[rows].float() / WIN_RATE_CP)
+        expected = torch.sigmoid(self.scores[rows].float() * (self.score_factor / WIN_RATE_CP))
         return torch.mean((torch.sigmoid(output * (TARGET_SCALE / WIN_RATE_CP)) - expected) ** 2)
 
 
@@ -99,14 +127,9 @@ def save(path: Path, content: dict[str, object]) -> None:
     partial.replace(path)
 
 
-def load_positions(args: argparse.Namespace) -> PackedPositions:
-    packed = PackedPositions.load_all(sorted(args.data))
-    if args.max_positions and len(packed) > args.max_positions:
-        end = args.max_positions
-        packed = PackedPositions(packed.boards[:end], packed.scores[:end], packed.black_to_move[:end])
-    if len(packed) <= args.validation:
-        raise ValueError(f"only {len(packed)} positions, but {args.validation} are kept back to measure the error")
-    return packed
+def random_order(count: int, seed: int, device: torch.device) -> torch.Tensor:
+    """Made on the CPU, so that it is the same after an interruption. 32 bits save memory."""
+    return torch.randperm(count, generator=torch.Generator().manual_seed(seed)).int().to(device)
 
 
 def main() -> None:
@@ -115,18 +138,21 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     resume_path = args.output_dir / "resume.pt"
 
-    positions = Positions(load_positions(args), device)
-    # The same split and order after an interruption
-    order = torch.randperm(len(positions), generator=torch.Generator().manual_seed(args.seed))
-    validation = order[:args.validation].to(device)
+    positions = Positions(sorted(args.data), args.max_positions, args.score_factor, device)
+    if len(positions) <= args.validation:
+        raise ValueError(f"only {len(positions)} positions, but {args.validation} are kept back to measure the error")
+    order = random_order(len(positions), args.seed, device)
+    validation = order[:args.validation]
     training = order[args.validation:]
     batches = max(1, len(training) // args.batch_size)
     steps = max(1, round(args.epochs * batches))
     settings = {"positions": len(positions), "steps": steps, "batch_size": args.batch_size,
-                "half_dim": args.half_dim, "seed": args.seed, "lr": args.lr}
+                "half_dim": args.half_dim, "hidden1_dim": args.hidden1_dim,
+                "design": args.design, "score_factor": args.score_factor, "seed": args.seed, "lr": args.lr}
 
     torch.manual_seed(args.seed)
-    model = TceNnueModel(half_dim=args.half_dim, shared_features=True).to(device)
+    model = TceNnueModel(half_dim=args.half_dim, hidden1_dim=args.hidden1_dim, shared_features=True,
+                         clipped_accumulator=args.design == "clipped").to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     step = 0
     if resume_path.exists():
@@ -146,13 +172,12 @@ def main() -> None:
     while step < steps:
         if step // batches != epoch:
             epoch = step // batches
-            shuffle = torch.randperm(len(training), generator=torch.Generator().manual_seed(args.seed + 1 + epoch))
-            epoch_rows = training[shuffle].to(device)
+            shuffle = random_order(len(training), args.seed + 1 + epoch, device)
         first = (step % batches) * args.batch_size
         for group in optimizer.param_groups:
             group["lr"] = learning_rate(step, steps, args.lr)
         optimizer.zero_grad(set_to_none=True)
-        loss = positions.loss(model, epoch_rows[first:first + args.batch_size])
+        loss = positions.loss(model, training[shuffle[first:first + args.batch_size]])
         loss.backward()
         optimizer.step()
         summed += loss.detach()

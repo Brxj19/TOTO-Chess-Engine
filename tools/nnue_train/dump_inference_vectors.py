@@ -18,7 +18,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from tce_nnue_train.dataset import TceNnueFeatureDataset  # noqa: E402
 from tce_nnue_train.quantize import QuantizedNetwork, quantize_checkpoint  # noqa: E402
-from tce_nnue_train.tcennue_format import read_tcennue  # noqa: E402
+from tce_nnue_train.tcennue_format import CLIPPED_FORMAT_VERSION, read_tcennue  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -99,7 +99,11 @@ def predict_cp(
 
     h1_w = tensors["hidden1_weight"].astype(np.int64)
     h1_b = tensors["hidden1_bias"].astype(np.int64)
-    h1 = clipped_relu((h1_w @ x_int + h1_b).astype(np.float64) * scales["hidden1_bias"])
+    if qnet.metadata.get("format_version") == CLIPPED_FORMAT_VERSION:
+        x = clipped_relu(x_int * scales["ft_weight"])
+        h1 = clipped_relu(h1_w @ x * scales["hidden1_weight"] + h1_b * scales["hidden1_bias"])
+    else:
+        h1 = clipped_relu((h1_w @ x_int + h1_b).astype(np.float64) * scales["hidden1_bias"])
 
     h2_w = tensors["hidden2_weight"].astype(np.float64) * scales["hidden2_weight"]
     h2_b = tensors["hidden2_bias"].astype(np.float64) * scales["hidden2_bias"]

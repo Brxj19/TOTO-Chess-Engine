@@ -27,6 +27,9 @@ class TceNnueModel(nn.Module):
     With shared_features, a piece on a square also has weights that all king
     squares have in common, so that rare king squares learn from the others.
     They exist only in training: exported_state_dict() adds them to the normal ones.
+
+    With clipped_accumulator, each accumulator value is a neuron of its own instead of
+    only a sum. Its inputs must then include the kings (format version 2).
     """
 
     def __init__(
@@ -37,12 +40,14 @@ class TceNnueModel(nn.Module):
         hidden2_dim: int = 32,
         activation: str = "clipped_relu",
         shared_features: bool = False,
+        clipped_accumulator: bool = False,
     ) -> None:
         super().__init__()
         self.feature_count = int(feature_count)
         self.half_dim = int(half_dim)
         self.hidden1_dim = int(hidden1_dim)
         self.hidden2_dim = int(hidden2_dim)
+        self.clipped_accumulator = bool(clipped_accumulator)
 
         self.feature_transformer = nn.EmbeddingBag(
             self.feature_count,
@@ -119,10 +124,13 @@ class TceNnueModel(nn.Module):
         opponent_acc = torch.where(white_to_move.unsqueeze(1), black_acc, white_acc)
 
         x = torch.cat([stm_acc, opponent_acc], dim=1)
+        if self.clipped_accumulator:
+            x = torch.clamp(x, 0.0, 1.0)
         return self.network(x).squeeze(1)
 
-    def config(self) -> dict[str, int]:
+    def config(self) -> dict[str, int | bool]:
         return {
+            "clipped_accumulator": self.clipped_accumulator,
             "feature_count": self.feature_count,
             "half_dim": self.half_dim,
             "hidden1_dim": self.hidden1_dim,

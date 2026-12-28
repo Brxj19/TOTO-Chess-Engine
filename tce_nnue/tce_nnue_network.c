@@ -23,6 +23,8 @@ typedef struct {
    The engine searches with one thread, so the work arrays are kept here too. */
 typedef struct {
     int ready;
+    int clipped;            /* the accumulators are limited to 0..1 */
+    float accumulator_scale;
     DenseLayer hidden1;
     DenseLayer hidden2;
     DenseLayer output;
@@ -86,6 +88,7 @@ int tce_nnue_network_prepare(void)
     const TceNnueFileHeader *header = tce_nnue_loader_header();
     const TceNnueScales *scales = tce_nnue_loader_scales();
     int half_dim, hidden1_dim, hidden2_dim;
+    double input_scale;
 
     tce_nnue_network_free();
     if (!tce_nnue_loader_is_loaded() || !header || !scales)
@@ -95,10 +98,15 @@ int tce_nnue_network_prepare(void)
     hidden1_dim = (int)header->hidden1_dim;
     hidden2_dim = (int)header->hidden2_dim;
 
-    /* the accumulators hold whole numbers, so their scale goes into the first layer */
+    /* the accumulators hold whole numbers: their scale goes into the first layer,
+       unless they are clipped, which needs their real values */
+    network.clipped = header->format_version == TCE_NNUE_FORMAT_VERSION_CLIPPED;
+    network.accumulator_scale = (float)scales->ft_weight;
+    input_scale = network.clipped ? scales->hidden1_weight : scales->hidden1_bias;
+
     network.ready =
         !prepare_layer(&network.hidden1, half_dim * 2, hidden1_dim,
-                       TCE_NNUE_TENSOR_HIDDEN1_WEIGHT, scales->hidden1_bias,
+                       TCE_NNUE_TENSOR_HIDDEN1_WEIGHT, input_scale,
                        TCE_NNUE_TENSOR_HIDDEN1_BIAS, scales->hidden1_bias) &&
         !prepare_layer(&network.hidden2, hidden1_dim, hidden2_dim,
                        TCE_NNUE_TENSOR_HIDDEN2_WEIGHT, scales->hidden2_weight,
@@ -185,6 +193,10 @@ int tce_nnue_evaluate_sparse(
         network.hidden1_input[i] = (float)stm_acc[i];
         network.hidden1_input[half_dim + i] = (float)opp_acc[i];
     }
+    if (network.clipped)
+        for (int i = 0; i < half_dim * 2; i++)
+            network.hidden1_input[i] =
+                clipped_relu(network.hidden1_input[i] * network.accumulator_scale);
 
     for (int row = 0; row < network.hidden1.outputs; row++)
         network.hidden1_output[row] =
