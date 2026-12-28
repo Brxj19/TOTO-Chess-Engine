@@ -18,7 +18,8 @@ TOTO-Chess-Engine
 ├── tests            # automated tests
 ├── tools
 │   ├── nnue_train   # training of TOTO's own network
-│   └── book         # makes the opening book
+│   ├── book         # makes the opening book
+│   └── lichess      # runs TOTO as a bot on Lichess
 ├── notebooks        # training on Google Colab
 ├── docs             # guides, plans and the bug list
 ├── makefile         # "make help" lists what it can do
@@ -136,6 +137,10 @@ best move of a real search.
 
 `books/toto-book.bin` is made from the [opening names of Lichess](https://github.com/lichess-org/chess-openings) (CC0),
 and Stockfish took out the weak moves. `tools/book/make_book.py` makes it again.
+
+## TOTO on Lichess
+
+`tools/lichess/bot.sh` runs TOTO as a bot on Lichess. [docs/LICHESS_BOT.md](docs/LICHESS_BOT.md) explains it step by step.
 
 ## Build options
 
