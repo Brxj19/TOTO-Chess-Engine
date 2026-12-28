@@ -129,7 +129,8 @@ static int parse_header(const unsigned char *bytes, size_t size, TceNnueFileHead
         return 1;
     }
 
-    if (header->format_version != TCE_NNUE_FORMAT_VERSION) {
+    if (header->format_version != TCE_NNUE_FORMAT_VERSION_PLAIN &&
+        header->format_version != TCE_NNUE_FORMAT_VERSION_CLIPPED) {
         fprintf(stderr, "tce_nnue: unsupported format version %u\n",
                 header->format_version);
         return 1;

@@ -6,6 +6,79 @@ The TCE-owned NNUE backend is integrated and stable enough to play games, but th
 
 The main observed weakness is material and tactical blindness. One concrete example was allowing `Qxf6` followed by `Nxf6`, where the model did not punish queen loss strongly enough.
 
+## Training From Self-Play
+
+The engine can create its own training data. The scores come from the evaluation it uses at that time, so with the
+default network the new one learns from Stockfish's.
+
+```sh
+python3 tools/nnue_train/generate_selfplay.py --output data/selfplay.csv --positions 400000 --nodes 3000
+python3 tools/nnue_train/build_features.py --input data/selfplay.csv --output data/selfplay.npz --clamp-cp 2000
+python3 tools/nnue_train/train_tce_nnue.py --data data/selfplay.npz --output-dir data/run --epochs 12 --batch-size 1024
+python3 tools/nnue_train/export_tcennue.py --checkpoint data/run/checkpoints/best.pt --output data/run/net.tcennue
+```
+
+`--add-mirrors` is not needed: the network sees a position and its color-swapped mirror as the same input.
+
+A trial on 2026-12-27 with 400,000 positions (about 15 minutes of self-play and 5 minutes of training on 4 cores).
+All matches had 100 games and 20,000 nodes per move:
+
+| Training | Validation error (cp) | Against counting material | Against the Stockfish network |
+| --- | --- | --- | --- |
+| Before: separate weights for each king square, centipawn loss | 183 | not measured | not measured |
+| `--shared-features` | 160 | +44 =8 -48 | +1 =6 -93 |
+| `--shared-features`, `--loss win-rate` (now the default) | 158 | +52 =10 -38 | +0 =8 -92 |
+
+The second network beat the first by +98 =0 -2. The error on positions the network has seen is much smaller (97 cp), so
+more positions are the next step.
+
+## Training On A Google GPU
+
+`notebooks/train_network.ipynb` does the whole job on Google Colab:
+[open it there](https://colab.research.google.com/github/Brxj19/TOTO-Chess-Engine/blob/main/notebooks/train_network.ipynb),
+choose a T4 GPU and run all cells. It takes positions from Lichess's free collection (416 million, scored by Stockfish),
+packs them, trains, and saves two networks in Google Drive. After a disconnect it goes on from the last save.
+
+The two steps also work on their own:
+
+```sh
+python3 tools/nnue_train/packed_positions.py --input data_0000.parquet --output-dir data/packed
+python3 tools/nnue_train/train_packed.py --data data/packed/*.npz --output-dir data/run
+```
+
+`packed_positions.py` keeps quiet positions only: no captures or promotions as best move, and at least depth 16. Mates
+and very high scores count as 20 pawns. It stops when the scores do not fit the pieces on the board.
+
+The first run on 2026-12-28 used 110 million positions, 25 minutes on a T4 and less than 1 compute unit. Matches with
+20,000 nodes per move:
+
+| Opponent | Result |
+| --- | --- |
+| Counting material | +53 =3 -4 |
+| The trial network with 400,000 positions | +52 =1 -7 |
+| The Stockfish network | +7 =5 -88 |
+| The Stockfish network, with all scores multiplied by 2.4 | +14 =9 -77 |
+
+So `train_packed.py` now multiplies Lichess's scores by 2.4: today's Stockfish calls 100 what TOTO's search, made for an
+older one, knows as about 240. The first run also left out mates and decided positions, so it scored a queen against a
+king as only about 6 pawns.
+
+There is also a second design, `--design clipped` (format version 2): 256 values for each side instead of 128, each
+limited to 0..1 like the other neurons, and the kings are features. The engine reads both. With only 400,000 positions it
+predicted scores of new games better (error 0.0228 against 0.0247) but did not play better than `plain`: +12 =7 -21. So
+the notebook trains both, to compare them with much more data.
+
+The second run on 2026-12-28 did that with 14 files. Matches of 100 games against the Stockfish network:
+
+| Network | Validation error | 20,000 nodes per move | 0.1 seconds per move |
+| --- | --- | --- | --- |
+| `clipped` | 0.0169 | +17 =32 -51 | +9 =13 -78 |
+| `plain` | 0.0217 | +9 =16 -75 | not measured |
+
+`clipped` is the better design. With equal time it loses more, partly because it looks at only about 70% as many positions
+per second as the Stockfish network. Its training error (0.0135) is well below the validation error, so more positions
+should help more than longer training. The Stockfish network stays the default.
+
 ## Why Opening Suites Matter
 
 The Cute Chess match repeated very similar games because no opening suite or book was used. Deterministic engines starting from the same position often choose the same moves, so repeated games do not give enough variety.

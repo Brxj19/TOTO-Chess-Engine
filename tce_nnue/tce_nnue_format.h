@@ -5,7 +5,10 @@
 
 #define TCE_NNUE_MAGIC "TCENNUE"
 #define TCE_NNUE_MAGIC_SIZE 8
-#define TCE_NNUE_FORMAT_VERSION 1u
+/* Version 1: kings are no features, and the accumulators go straight into the first layer.
+   Version 2: kings are features too, and the accumulators are clipped to 0..1 like the layers. */
+#define TCE_NNUE_FORMAT_VERSION_PLAIN 1u
+#define TCE_NNUE_FORMAT_VERSION_CLIPPED 2u
 #define TCE_NNUE_HEADER_SIZE 52u
 #define TCE_NNUE_CHECKSUM_SIZE 32u
 #define TCE_NNUE_TENSOR_COUNT 7u

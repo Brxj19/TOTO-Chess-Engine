@@ -11,6 +11,7 @@ import torch
 
 from .features import FEATURE_COUNT
 from .model import TceNnueModel
+from .tcennue_format import CLIPPED_FORMAT_VERSION, FORMAT_VERSION
 
 
 INT16_MAX = 32767
@@ -58,13 +59,14 @@ def checkpoint_target_scale(checkpoint: dict[str, Any]) -> float:
     return target_scale
 
 
-def checkpoint_model_config(checkpoint: dict[str, Any]) -> dict[str, int]:
+def checkpoint_model_config(checkpoint: dict[str, Any]) -> dict[str, int | bool]:
     model_config = dict(checkpoint.get("model_config", {}))
     model_config.setdefault("feature_count", FEATURE_COUNT)
     model_config.setdefault("half_dim", 128)
     model_config.setdefault("hidden1_dim", 64)
     model_config.setdefault("hidden2_dim", 32)
     return {
+        "clipped_accumulator": bool(model_config.get("clipped_accumulator", False)),
         "feature_count": int(model_config["feature_count"]),
         "half_dim": int(model_config["half_dim"]),
         "hidden1_dim": int(model_config["hidden1_dim"]),
@@ -153,6 +155,7 @@ def quantize_model(model: TceNnueModel, target_scale: float) -> QuantizedNetwork
 
     metadata = {
         "quantization_version": 1,
+        "format_version": CLIPPED_FORMAT_VERSION if model.clipped_accumulator else FORMAT_VERSION,
         "target_scale": target_scale,
         "feature_count": model.feature_count,
         "half_dim": model.half_dim,
@@ -197,6 +200,8 @@ def quantized_forward_check(qnet: QuantizedNetwork, active_features: list[int]) 
     out_b = qnet.tensors["output_bias"].astype(np.float32) * np.float32(scales["output_bias"])
 
     acc = ft[np.asarray(active_features, dtype=np.int64)].sum(axis=0)
+    if md.get("format_version") == CLIPPED_FORMAT_VERSION:
+        acc = np.clip(acc, DEFAULT_ACTIVATION_MIN, DEFAULT_ACTIVATION_MAX)
     x = np.concatenate([acc, acc])
     x = np.clip(h1_w @ x + h1_b, DEFAULT_ACTIVATION_MIN, DEFAULT_ACTIVATION_MAX)
     x = np.clip(h2_w @ x + h2_b, DEFAULT_ACTIVATION_MIN, DEFAULT_ACTIVATION_MAX)

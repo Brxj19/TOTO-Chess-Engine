@@ -10,7 +10,10 @@ from typing import Any
 
 
 MAGIC = b"TCENNUE\0"
+# Version 1: kings are no features, and the accumulators go straight into the first layer.
+# Version 2: kings are features too, and the accumulators are clipped to 0..1 like the layers.
 FORMAT_VERSION = 1
+CLIPPED_FORMAT_VERSION = 2
 CHECKSUM_SIZE = 32
 HEADER_STRUCT = struct.Struct("<8sIIIIIIdIQ")
 

@@ -10,7 +10,7 @@ Current scope:
 - validate the expected tensor names, dtypes, offsets, and sizes;
 - verify the trailing SHA256 checksum;
 - expose `tce_nnue_load()` and `tce_nnue_free()`.
-- run scalar sparse inference with `tce_nnue_evaluate_sparse()`;
+- run sparse inference (the dense layers are kept as floats, which the compiler vectorizes) with `tce_nnue_evaluate_sparse()`;
 - support the optional engine evaluation backend selected by UCI `EvalBackend`.
 
 The TCE-owned backend is integrated through `evaluate()`, but the Stockfish NNUE path is still present and remains the safe fallback. The UCI backend selector currently defaults to `tce`; a valid `.tcennue` must still be loaded through `EvalFile`, otherwise evaluation falls back to the Stockfish NNUE evaluator instead of crashing.
@@ -30,4 +30,4 @@ make check-tcennue-infer \
   VECTORS=tools/nnue_train/test_vectors/inference_sample.json
 ```
 
-The next runtime stage is performance work after strength validation: keep scalar parity stable, avoid hot-path allocation, then consider incremental accumulators and SIMD.
+The next runtime stage is performance work after strength validation: keep scalar parity stable, then consider incremental accumulators.

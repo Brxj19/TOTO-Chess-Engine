@@ -64,7 +64,7 @@ def build_payload_and_metadata(qnet: QuantizedNetwork) -> tuple[bytes, dict[str,
     metadata = dict(qnet.metadata)
     metadata.update(
         {
-            "format_version": FORMAT_VERSION,
+            "format_version": metadata.get("format_version", FORMAT_VERSION),
             "header_size": HEADER_STRUCT.size,
             "checksum": "sha256(header+metadata+payload)",
             "payload_size": len(payload),
@@ -79,7 +79,7 @@ def export_tcennue(qnet: QuantizedNetwork, output_path: str | Path) -> dict[str,
     payload, metadata = build_payload_and_metadata(qnet)
     metadata_bytes = canonical_json_bytes(metadata)
     header = TcennueHeader(
-        format_version=FORMAT_VERSION,
+        format_version=int(metadata["format_version"]),
         feature_count=int(metadata["feature_count"]),
         half_dim=int(metadata["half_dim"]),
         hidden1_dim=int(metadata["hidden1_dim"]),

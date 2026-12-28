@@ -42,6 +42,23 @@ class TrainArgs:
     num_workers: int
     patience: int
     min_delta: float
+    shared_features: bool
+    loss: str
+
+
+# centipawns that turn an even game into about 73% of the points
+WIN_RATE_CP = 400.0
+
+
+class WinRateLoss(nn.Module):
+    """Compares expected results, so that an error counts most in an even position."""
+
+    def __init__(self, target_scale: float) -> None:
+        super().__init__()
+        self.factor = target_scale / WIN_RATE_CP
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return torch.mean((torch.sigmoid(pred * self.factor) - torch.sigmoid(target * self.factor)) ** 2)
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,6 +76,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--min-delta", type=float, default=0.0)
+    parser.add_argument("--shared-features", action=argparse.BooleanOptionalAction, default=True,
+                        help="Let king squares learn from each other. The exported file stays the same size.")
+    parser.add_argument("--loss", choices=("win-rate", "centipawns"), default="win-rate",
+                        help="Measure errors in expected results (default) or in centipawns.")
     return parser.parse_args()
 
 
@@ -148,13 +169,12 @@ def validate(model, loader, loss_fn, device, target_scale: float) -> tuple[float
     return total_loss / max(1, total), (total_abs / max(1, total)) * target_scale
 
 
-def save_checkpoint(path: Path, epoch: int, model, optimizer, args: TrainArgs, metrics: dict[str, float]) -> None:
+def save_checkpoint(path: Path, epoch: int, model, args: TrainArgs, metrics: dict[str, float]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "epoch": epoch,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
+            "model_state_dict": model.exported_state_dict(),
             "config": asdict(args),
             "model_config": model.config(),
             "metrics": metrics,
@@ -196,9 +216,10 @@ def main() -> None:
     model = TceNnueModel(
         feature_count=dataset.feature_count or FEATURE_COUNT,
         half_dim=args.half_dim,
+        shared_features=args.shared_features,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    loss_fn = nn.SmoothL1Loss()
+    loss_fn = WinRateLoss(args.target_scale) if args.loss == "win-rate" else nn.SmoothL1Loss()
 
     with (output_dir / "config.json").open("w", encoding="utf-8") as config_file:
         json.dump({"training": asdict(args), "model": model.config()}, config_file, indent=2)
@@ -218,13 +239,13 @@ def main() -> None:
             "val_mae_cp": val_mae,
         }
         append_log(output_dir / "training_log.csv", {"epoch": epoch, **metrics})
-        save_checkpoint(output_dir / "checkpoints" / "latest.pt", epoch, model, optimizer, args, metrics)
+        save_checkpoint(output_dir / "checkpoints" / "latest.pt", epoch, model, args, metrics)
 
         improved = val_loss < best_val - args.min_delta
         if improved:
             best_val = val_loss
             stale_epochs = 0
-            save_checkpoint(output_dir / "checkpoints" / "best.pt", epoch, model, optimizer, args, metrics)
+            save_checkpoint(output_dir / "checkpoints" / "best.pt", epoch, model, args, metrics)
         else:
             stale_epochs += 1
 

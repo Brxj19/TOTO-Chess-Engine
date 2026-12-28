@@ -6,6 +6,7 @@
 """
 
 import hashlib
+import itertools
 import json
 import os
 import queue
@@ -387,7 +388,8 @@ FEATURES, HALF, HIDDEN1, HIDDEN2, TARGET_SCALE = 64 * 12 * 64, 9, 5, 3, 1000.0
 
 
 class TinyNetwork:
-    def __init__(self, seed=1, output_gain=1.0):
+    def __init__(self, seed=1, output_gain=1.0, version=1):
+        self.version = version
         rng = random.Random(seed)
         values = lambda count, limit: [rng.randint(-limit, limit) for _ in range(count)]
         self.scales = {
@@ -418,7 +420,7 @@ class TinyNetwork:
             payload += data
         metadata = json.dumps({"padding": padding, "tensors": entries,
                                "weight_scales": self.scales}).encode()
-        body = struct.pack("<8sIIIIIIdIQ", b"TCENNUE\0", 1, FEATURES, HALF, HIDDEN1, HIDDEN2, 1,
+        body = struct.pack("<8sIIIIIIdIQ", b"TCENNUE\0", self.version, FEATURES, HALF, HIDDEN1, HIDDEN2, 1,
                            TARGET_SCALE, len(entries), len(metadata)) + metadata + payload
         checksum = hashlib.sha256(body).digest()
         path.write_bytes(body + (bytes(32) if corrupt_checksum else checksum))
@@ -441,9 +443,9 @@ class TinyNetwork:
             king = next(square for char, square in pieces if char == ("K" if white else "k")) ^ flip
             total = [0] * HALF
             for char, square in pieces:
-                if char in "Kk":
+                if char in "Kk" and self.version == 1:
                     continue
-                kind = "pnbrq".index(char.lower()) + (0 if char.isupper() == white else 6)
+                kind = "pnbrqk".index(char.lower()) + (0 if char.isupper() == white else 6)
                 feature = (king * 12 + kind) * 64 + (square ^ flip)
                 for i in range(HALF):
                     total[i] += data["ft_weight"][feature * HALF + i]
@@ -458,6 +460,8 @@ class TinyNetwork:
 
         clip = lambda values: [min(1.0, max(0.0, value)) for value in values]
         x = accumulator(side == "w") + accumulator(side != "w")
+        if self.version == 2:
+            x = clip(x)
         x = clip(layer("hidden2", clip(layer("hidden1", x))))
         return layer("output", x)[0] * TARGET_SCALE
 
@@ -485,14 +489,15 @@ class Networks(EngineTestCase):
                 self.assertEqual(self.static_eval(fen), score)
 
     def test_own_network_matches_reference(self):
-        for padding in ("", "x", "xx", "xxx"):  # shifts the alignment of the tensors
-            network = TinyNetwork(seed=len(padding))
+        # the padding shifts the alignment of the tensors
+        for version, padding in itertools.product((1, 2), ("", "x", "xx", "xxx")):
+            network = TinyNetwork(seed=len(padding), version=version)
             path = self.folder / f"tiny network {len(padding)}.tcennue"
             network.write(path, padding=padding)
             self.assertIn("loaded TCE NNUE", self.load(path))
             scores = set()
             for fen, _ in STOCKFISH_SCORES:
-                with self.subTest(fen=fen, padding=padding):
+                with self.subTest(fen=fen, padding=padding, version=version):
                     score = self.static_eval(fen)
                     scores.add(score)
                     self.assertAlmostEqual(score, network.evaluate(fen), delta=1)
@@ -513,6 +518,8 @@ class Networks(EngineTestCase):
         network = TinyNetwork()
         del network.scales["hidden2_bias"]
         network.write(bad)
+        self.assertIn("failed to load", self.load(bad))
+        TinyNetwork(version=3).write(bad)
         self.assertIn("failed to load", self.load(bad))
         for data in (b"", b"TCENNUE\0", os.urandom(500)):
             bad.write_bytes(data)

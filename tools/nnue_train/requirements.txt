@@ -1,5 +1,6 @@
 numpy
 python-chess
 pandas
+pyarrow
 torch
 tqdm

@@ -2725,116 +2725,18 @@ int nnue_squares[64] = {
 	a8, b8, c8, d8, e8, f8, g8, h8
 };
 
-static inline int tce_feature_piece_type(int piece, int perspective)
-{
-    int piece_color = (piece <= K) ? white : black;
-    int piece_kind = piece % 6;
-    int type = 0;
-
-    switch (piece_kind)
-    {
-        case P: type = 0; break;
-        case N: type = 1; break;
-        case B: type = 2; break;
-        case R: type = 3; break;
-        case Q: type = 4; break;
-        case K: type = 5; break;
-    }
-
-    if (piece_color != perspective)
-        type += 6;
-
-    return type;
-}
-
-static inline int tce_python_square(int square)
-{
-    return square ^ 56;
-}
-
-static inline int tce_oriented_square(int square, int perspective)
-{
-    int py_square = tce_python_square(square);
-    return (perspective == white) ? py_square : (py_square ^ 63);
-}
-
-static int build_tce_nnue_features(
-    int *white_features,
-    int *white_count,
-    int *black_features,
-    int *black_count
-)
-{
-    U64 bitboard;
-    int white_king_square = -1;
-    int black_king_square = -1;
-    int wcount = 0;
-    int bcount = 0;
-
-    if (!white_features || !black_features || !white_count || !black_count)
-        return 1;
-
-    if (bitboards[K])
-        white_king_square = get_ls1b_index(bitboards[K]);
-    if (bitboards[k])
-        black_king_square = get_ls1b_index(bitboards[k]);
-
-    if (white_king_square == -1 || black_king_square == -1)
-        return 1;
-
-    int white_king_bucket = tce_oriented_square(white_king_square, white);
-    int black_king_bucket = tce_oriented_square(black_king_square, black);
-
-    for (int bb_piece = P; bb_piece <= k; bb_piece++)
-    {
-        if (bb_piece == K || bb_piece == k)
-            continue;
-
-        bitboard = bitboards[bb_piece];
-        while (bitboard)
-        {
-            int square = get_ls1b_index(bitboard);
-            int white_piece_type = tce_feature_piece_type(bb_piece, white);
-            int black_piece_type = tce_feature_piece_type(bb_piece, black);
-            int white_square = tce_oriented_square(square, white);
-            int black_square = tce_oriented_square(square, black);
-
-            white_features[wcount++] =
-                (white_king_bucket * 12 + white_piece_type) * 64 + white_square;
-            black_features[bcount++] =
-                (black_king_bucket * 12 + black_piece_type) * 64 + black_square;
-
-            pop_bit(bitboard, square);
-        }
-    }
-
-    *white_count = wcount;
-    *black_count = bcount;
-    return 0;
-}
-
 static int evaluate_tce_nnue_backend(int *score)
 {
-    int white_features[32];
-    int black_features[32];
-    int white_count = 0;
-    int black_count = 0;
+    uint64_t pieces[12];
 
     if (!tceNnueLoaded)
         return 1;
 
-    if (build_tce_nnue_features(white_features, &white_count,
-                                black_features, &black_count))
-        return 1;
+    // the network counts squares from a1, the engine from a8
+    for (int piece = P; piece <= k; piece++)
+        pieces[piece] = __builtin_bswap64(bitboards[piece]);
 
-    return tce_nnue_evaluate_sparse(
-        white_features,
-        white_count,
-        black_features,
-        black_count,
-        side,
-        score
-    );
+    return tce_nnue_evaluate_board(pieces, side, score);
 }
 
 // keep static evaluation far away from the mate scores
