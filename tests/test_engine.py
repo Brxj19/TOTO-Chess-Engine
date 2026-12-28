@@ -351,7 +351,11 @@ class TimeControl(EngineTestCase):
         move, _ = self.engine.go(clock)
         clear = time.monotonic() - start
         self.assertEqual(move, "e4d5")
-        self.assertLess(clear, self.search_time(clock))
+        # A middlegame with many good moves
+        self.engine.send("position fen r2q1rk1/1b1nbppp/pp1ppn2/8/2PNP3/1PN1B3/P1Q1BPPP/2R2RK1 w - - 0 13")
+        start = time.monotonic()
+        self.engine.go(clock)
+        self.assertLess(clear, time.monotonic() - start)
 
     def test_the_clock_lasts_for_a_whole_game(self):
         left = 2.0
