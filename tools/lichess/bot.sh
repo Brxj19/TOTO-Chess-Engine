@@ -89,6 +89,7 @@ run() {
 upgrade() {
     echo "This turns the account of your token into a bot account for ever."
     echo "People can't play on it any more. It only works if the account has never played a game."
+    echo "TOTO goes online right after it and takes challenges. Ctrl+C stops it."
     local answer
     read -rp "Type yes to go on: " answer
     [ "$answer" = "yes" ] || fail "Nothing was changed."
