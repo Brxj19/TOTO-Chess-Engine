@@ -1,0 +1,85 @@
+# TOTO's settings for lichess-bot (https://github.com/lichess-bot-devs/lichess-bot).
+# Everything that is not here has the default of lichess-bot, see its config.yml.default.
+# "bot.sh" fills in {TOTO}, the folder of this repository. The token never belongs in this file.
+
+token: ""
+url: "https://lichess.org/"
+
+engine:
+  dir: "{TOTO}"
+  name: "tce"
+  working_dir: "{TOTO}"
+  protocol: "uci"
+  ponder: false                    # TOTO can't think on the opponent's time yet
+
+  # lichess-bot reads the book and not TOTO, because it gives no clock for the first move of a game,
+  # and TOTO uses its book only in games on the clock.
+  polyglot:
+    enabled: true
+    book:
+      standard:
+        - "{TOTO}/books/toto-book.bin"
+    min_weight: 1
+    selection: "weighted_random"
+    max_depth: 20
+
+  draw_or_resign:
+    resign_enabled: false
+    offer_draw_enabled: true
+    offer_draw_score: 0
+    offer_draw_moves: 10
+    offer_draw_pieces: 10
+
+  uci_options:                     # TOTO has no options for threads or tablebases
+    Hash: 256
+    OwnBook: false
+
+move_overhead: 1000                # milliseconds kept for the way to Lichess and back
+abort_time: 30
+quit_after_all_games_finish: true  # Ctrl+C lets TOTO finish its game first
+
+challenge:
+  concurrency: 1                   # TOTO uses one processor core for each game
+  sort_by: "first"
+  preference: "human"
+  accept_bot: true
+  min_base: 60                     # seconds
+  max_base: 1800
+  min_increment: 0
+  max_increment: 20
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+  modes:
+    - casual
+    - rated
+  bullet_requires_increment: true
+  recent_bot_challenge_age: 3600   # no bot takes all the time: at most 4 games an hour with the same one
+  max_recent_bot_challenges: 4
+
+greeting:
+  hello: "Hi {opponent}! I'm TOTO, a chess engine written in C. Good luck!"
+  goodbye: "Good game, {opponent}!"
+  hello_spectators: "Hi! I'm TOTO, a chess engine."
+  goodbye_spectators: "Thanks for watching!"
+
+pgn_directory: "{TOTO}/data/lichess-games"
+pgn_file_grouping: "all"
+
+matchmaking:
+  allow_matchmaking: {FIND_OPPONENTS}   # "bot.sh start --find-opponents" switches it on
+  challenge_variant: "standard"
+  challenge_timeout: 5             # minutes without a game before TOTO asks another bot
+  challenge_initial_time:
+    - 180
+    - 300
+  challenge_increment:
+    - 2
+    - 3
+  opponent_rating_difference: 400
+  challenge_mode: "rated"
+  challenge_filter: "coarse"       # a bot that says no is not asked again that day
