@@ -5,26 +5,27 @@ TOTO is a chess engine implemented in C. This project aims to provide a robust a
 ## Project Structure
 
 ```
-TOTO
-├── nnue
-│   ├── misc.cpp              #stockfish nnue utils implementations
-│   ├── nnue.cpp              #stockfish nnue evaluation implementations
-│   ├── misc.h                #stockfish nnue utils header
-│   ├── nnue.h                #stockfish nnue evaluation header
-├── makefile                  # Make configuration file
-├── toto.c                    # toto chess engine file
-├── nnue_eval.c               #stockfish nnue wrapper implementations
-├── nnue_eval.h               #stockfish nnue wrapper header
-├── nn-eba324f53044.nnue      #stockfish nnue file
-├── toto-book.bin             #opening book (Polyglot format)
-├── book                      #reads the opening book
-├── cli                       #"toto": the commands for people
-├── tce_nnue                  #TCE-owned nnue evaluation
-├── tools/nnue_train          #TCE-owned nnue training tools
-├── tools/book                #makes the opening book
-├── tests                     #automated tests
-└── README.md                 # Documentation for the project
+TOTO-Chess-Engine
+├── src
+│   ├── engine       # the engine: board, moves, search, UCI (toto.c)
+│   ├── nnue         # reads Stockfish's network (code from Stockfish)
+│   ├── tce_nnue     # reads TOTO's own networks
+│   ├── book         # reads the opening book
+│   └── cli          # "toto": the commands for people
+├── networks         # the network TOTO plays with
+├── books            # the opening book
+├── games            # saved games of TOTO
+├── tests            # automated tests
+├── tools
+│   ├── nnue_train   # training of TOTO's own network
+│   └── book         # makes the opening book
+├── notebooks        # training on Google Colab
+├── docs             # guides, plans and the bug list
+├── makefile         # "make help" lists what it can do
+└── README.md
 ```
+
+`make` puts the two programs, `tce` and `toto`, into the main folder and everything else it makes into `build`.
 
 ## Setup Instructions
 
@@ -36,9 +37,10 @@ TOTO
 
 2. **Build the project using Make:**
    ```
-   make clean
    make
    ```
+
+   `make help` lists everything else that `make` can do.
 
 3. **Play:**
    ```
@@ -47,6 +49,9 @@ TOTO
 
 The build makes two programs: `toto` is for people, `tce` is the engine that `toto` and chess apps talk to.
 `toto` needs macOS or Linux.
+
+To use `tce` somewhere else, copy the files from `networks` and `books` too. It looks for them in the current folder,
+next to itself, and in the folders `networks` and `books` next to itself.
 
 ## Play and analyse in the terminal
 
@@ -129,7 +134,7 @@ Without them TOTO nearly always plays the same opening. Set them in your chess a
 Both work only in games on the clock (`go wtime ... btime ...`) and in `./toto play`. Analysis always gets the
 best move of a real search.
 
-`toto-book.bin` is made from the [opening names of Lichess](https://github.com/lichess-org/chess-openings) (CC0),
+`books/toto-book.bin` is made from the [opening names of Lichess](https://github.com/lichess-org/chess-openings) (CC0),
 and Stockfish took out the weak moves. `tools/book/make_book.py` makes it again.
 
 ## Build options

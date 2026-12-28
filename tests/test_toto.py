@@ -109,7 +109,7 @@ class Commands(unittest.TestCase):
             self.assertIn("move 1 of Black is not legal: e4", run("review", path, code=1))
 
     def test_all_saved_games_can_be_read(self):
-        for path in sorted((ROOT / "saved_games").glob("*.pgn")):
+        for path in sorted((ROOT / "games").glob("*.pgn")):
             with self.subTest(path=path.name):
                 self.assertIn("inaccuracies", run("review", str(path), "--depth", "1"))
 

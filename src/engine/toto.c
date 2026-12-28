@@ -258,6 +258,10 @@ int ply;
 // fifty move rule counter
 int fifty;
 
+// folder the engine was started from (with the last slash, empty if unknown)
+char engine_folder[4096] = "";
+#define file_path_size 8192
+
 #define default_eval_file "nn-eba324f53044.nnue"
 
 // opening book, and how much worse a move may be to be played for a change (in centipawns, 0 is off)
@@ -274,7 +278,7 @@ int multi_pv = 1;
 int game_ply = 0;
 
 // each backend remembers its own network, so switching backends never mixes them up
-char stockfishEvalFile[4096] = default_eval_file;
+char stockfishEvalFile[file_path_size] = default_eval_file;
 int stockfishNnueLoaded = 0;
 
 enum { eval_backend_stockfish, eval_backend_tce };
@@ -4779,6 +4783,26 @@ void parse_go(char *command)
     search_position(depth, playing);
 }
 
+// Finds a file that comes with the engine: in the current folder (GUIs may start the engine from
+// another one), next to the engine, or in "subfolder" next to the engine.
+// Writes its path to "path" and returns it, or returns "name" if there is no such file.
+static const char *find_file(char *path, const char *subfolder, const char *name)
+{
+    for (int place = 0; place < 3; place++)
+    {
+        snprintf(path, file_path_size, "%s%s%s%s", place ? engine_folder : "",
+                 place == 2 ? subfolder : "", place == 2 ? "/" : "", name);
+        
+        FILE *file = fopen(path, "rb");
+        if (file)
+        {
+            fclose(file);
+            return path;
+        }
+    }
+    return name;
+}
+
 static int has_tcennue_extension(const char *path)
 {
     size_t len = strlen(path);
@@ -4864,8 +4888,16 @@ static void set_eval_file(const char *path)
     if (has_tcennue_extension(path))
         load_tce_eval_file(path);
     
-    // GUIs often send the default value back, it's loaded already
-    else if (strcmp(path, default_eval_file) != 0 || !has_default_eval_file_loaded())
+    // the default network is known by its name alone, GUIs often send it back when it's loaded already
+    else if (strcmp(path, default_eval_file) == 0)
+    {
+        char found[file_path_size];
+        
+        if (!has_default_eval_file_loaded())
+            load_stockfish_eval_file(find_file(found, "networks", path));
+    }
+    
+    else
         load_stockfish_eval_file(path);
 }
 
@@ -5044,7 +5076,10 @@ void uci_loop()
             // GUIs often send the default value back, it's loaded already
             if (value != NULL && !(strcmp(value, default_book_file) == 0 && default_book_loaded))
             {
-                if (load_book(value)) default_book_loaded = 0;
+                char found[file_path_size];
+                int is_default = strcmp(value, default_book_file) == 0;
+                
+                if (load_book(is_default ? find_file(found, "books", value) : value)) default_book_loaded = is_default;
                 else printf("info string failed to load opening book %s\n", value);
             }
         }
@@ -5090,8 +5125,8 @@ void uci_loop()
  ==================================
 \**********************************/
 
-// path of a file in the folder of the engine, returns 0 if the folder is unknown
-static int path_next_to_engine(char *path, size_t size, const char *engine_path, const char *name)
+// remembers the folder of the engine, it stays empty if "engine_path" has none
+static void set_engine_folder(const char *engine_path)
 {
     const char *slash = strrchr(engine_path, '/');
     
@@ -5100,16 +5135,16 @@ static int path_next_to_engine(char *path, size_t size, const char *engine_path,
         if (slash == NULL || (backslash != NULL && backslash > slash)) slash = backslash;
     #endif
     
-    if (slash == NULL) return 0;
-    
-    snprintf(path, size, "%.*s%s", (int)(slash - engine_path + 1), engine_path, name);
-    return 1;
+    if (slash != NULL)
+        snprintf(engine_folder, sizeof(engine_folder), "%.*s", (int)(slash - engine_path + 1), engine_path);
 }
 
 // init all variables
 void init_all(const char *engine_path)
 {
-    char path[4096];
+    char path[file_path_size];
+    
+    set_engine_folder(engine_path);
     
     // init leaper pieces attacks
     init_leapers_attacks();
@@ -5128,19 +5163,15 @@ void init_all(const char *engine_path)
     init_hash_table(64);
     
     // init NNUE weights
-    if (init_nnue(default_eval_file) == 0)
-        stockfishNnueLoaded = 1;
-    
-    // GUIs may start the engine from another folder, so look next to the engine too
-    else if (path_next_to_engine(path, sizeof(path), engine_path, default_eval_file) && init_nnue(path) == 0)
+    const char *network = find_file(path, "networks", default_eval_file);
+    if (init_nnue(network) == 0)
     {
         stockfishNnueLoaded = 1;
-        snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
+        snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", network);
     }
     
     // the opening book is optional
-    default_book_loaded = book_load(default_book_file) ||
-        (path_next_to_engine(path, sizeof(path), engine_path, default_book_file) && book_load(path));
+    default_book_loaded = book_load(find_file(path, "books", default_book_file));
     
     if (!stockfishNnueLoaded)
         printf("info string ERROR: %s not found, playing by material only\n", default_eval_file);

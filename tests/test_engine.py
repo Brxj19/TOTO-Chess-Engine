@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -644,6 +645,45 @@ STOCKFISH_SCORES = [
     ("8/5pk1/6p1/3p4/3P1P2/6P1/5K2/8 b - - 0 42", -64),
     ("4k3/8/8/3K4/8/8/3Q4/8 w - - 0 1", 1878),
 ]
+
+
+class DataFiles(unittest.TestCase):
+    """The network and the opening book are found in their folders and next to the engine."""
+
+    NETWORK, BOOK = "nn-eba324f53044.nnue", "toto-book.bin"
+
+    def check(self, networks, books):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        place = Path(folder.name)
+        for source, target in ((ROOT / "networks" / self.NETWORK, place / networks), (ROOT / "books" / self.BOOK, place / books)):
+            target.mkdir(exist_ok=True)
+            shutil.copy(source, target)
+        shutil.copy(ENGINE, place / "tce")
+        engine = Engine(cwd="/", command=str(place / "tce"))
+        self.addCleanup(engine.close)
+        engine.send("setoption name EvalBackend value stockfish", "position startpos")
+        engine.ask("isready", "readyok")
+        self.assertNotIn("ERROR", "\n".join(engine.log))
+        self.assertIn("info string book move", engine.ask("go wtime 60000 btime 60000", "bestmove"))
+        return engine
+
+    def test_own_folders(self):
+        self.check("networks", "books")
+
+    def test_all_in_one_folder(self):
+        self.check(".", ".")
+
+    def test_back_to_the_default_by_name(self):
+        engine = self.check("networks", "books")
+        with tempfile.TemporaryDirectory() as folder:
+            network, book = Path(folder) / "other.nnue", Path(folder) / "other.bin"
+            shutil.copy(ROOT / "networks" / self.NETWORK, network)
+            shutil.copy(ROOT / "books" / self.BOOK, book)
+            engine.ask(f"setoption name EvalFile value {network}", "info string loaded Stockfish NNUE")
+            engine.ask(f"setoption name BookFile value {book}", "info string loaded opening book")
+        engine.ask(f"setoption name EvalFile value {self.NETWORK}", "info string loaded Stockfish NNUE")
+        engine.ask(f"setoption name BookFile value {self.BOOK}", "info string loaded opening book")
 
 
 class Openings(unittest.TestCase):

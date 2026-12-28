@@ -2,6 +2,9 @@
 
 This document describes how TOTO Chess Engine currently evaluates positions with the imported Stockfish NNUE probe, and proposes a plan for adding a TCE-owned NNUE implementation without changing engine behavior in the planning phase.
 
+> This plan is older than the present folders. `toto.c` and `nnue_eval.*` are now in `src/engine/`, `nnue/` and
+> `tce_nnue/` in `src/`, and the network in `networks/`. The old copy `tce.c` is gone.
+
 ## 1. Current Evaluation And Stockfish NNUE Integration
 
 TCE currently has one static evaluation entry point in `toto.c`:

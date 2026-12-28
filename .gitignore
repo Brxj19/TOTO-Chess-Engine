@@ -7,11 +7,11 @@ __pycache__/
 *.py[cod]
 
 # Native build outputs
+/build/
 *.o
-tce
+*.d
+/tce
 /toto
-tools/nnue_train/check_tcennue_loader
-tools/nnue_train/check_tcennue_inference
 tools/nnue_train/test_vectors/inference_improved*_sample.json
 graphify-out/
 
@@ -20,7 +20,3 @@ data/
 
 # Local editor/OS noise
 .DS_Store
-
-# Build tracking files
-*.d
-.build-flags

@@ -84,9 +84,7 @@ known results. Everything listed as fixed was fixed together with this document.
 
 - `EvalBackend` defaults to `tce`, but there is no `.tcennue` network in the repository, so the
   engine always falls back to the Stockfish network.
-- `tce.c` is an old copy of the engine that is not built, and `tce.exe` is an old build.
-  Neither has these fixes.
-- There is no license file, although `nnue/` contains Stockfish-derived code.
+- There is no license file, although `src/nnue/` contains Stockfish-derived code.
 - The Windows code paths and a full training run were not tested.
 - Quiescence search ignores checks and quiet promotions. That is a strength improvement to
   measure in matches, not a bug.
