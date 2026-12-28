@@ -113,6 +113,9 @@ full screen app for the terminal. Add `tce` as an engine there.
    bookkey    (key of the position in an opening book)
    ```
 
+To see more than one good move, set `MultiPV`, for example `setoption name MultiPV value 3`. Each line of the
+answer has its number then (`multipv 2`). This is for analysis: in a game it only takes time away from the best move.
+
 ## Opening book and Variety
 
 Without them TOTO nearly always plays the same opening. Set them in your chess app, or with `setoption`:
