@@ -754,6 +754,14 @@ class Openings(unittest.TestCase):
         time.sleep(0.1)
         self.assertNotIn("a2a3", engine.ask("stop", "bestmove")[-1])
 
+    def test_own_book_leaves_out_a_bad_line(self):
+        # Black is a pawn behind after 5...Be7 6.dxe5 dxe5 7.Ng5, so the line may not even begin
+        moves = "e2e4 e7e5 g1f3 d7d6 d2d4 b8d7 f1c4"
+        engine = Engine()
+        self.addCleanup(engine.close)
+        engine.send("position startpos moves " + moves)
+        self.assertNotIn("info string book move", engine.ask("go wtime 400 btime 400", "bestmove"))
+
     def test_book_can_be_switched_off(self):
         engine = self.engine_with_book([(self.KEYS[0][0], self.code("a2a3"), 1)])
         engine.send("setoption name OwnBook value false")

@@ -6,7 +6,7 @@
     python3 tools/book/make_book.py chess-openings/*.tsv --engine stockfish --scores scores.json --out books/toto-book.bin
 
 The more named lines go through a move, the more often it is played. The engine takes out the moves that are
-clearly worse than the best one. Scores are kept in a file, so a second run needs no engine.
+clearly worse than the best one, or that lead to a bad position. Scores are kept in a file, so a second run needs no engine.
 """
 
 import argparse
@@ -44,25 +44,45 @@ def after(position, move):
 
 
 def score_positions(positions, engine_path, nodes, workers):
-    """Return {position: centipawns for the side to move}."""
-    scores = {}
+    """Yield {position: centipawns for the side to move} for one part of the positions after the other."""
 
     def work(part):
+        scores = {}
         with chess.engine.SimpleEngine.popen_uci(engine_path) as engine:
             for position in part:
                 board = chess.Board()
                 board.set_epd(position)
                 info = engine.analyse(board, chess.engine.Limit(nodes=nodes))
                 scores[position] = info["score"].relative.score(mate_score=10000)
+        return scores
 
     with ThreadPoolExecutor(workers) as pool:
-        list(pool.map(work, [positions[start::workers] for start in range(workers)]))
-    return scores
+        yield from pool.map(work, [positions[start:start + 100] for start in range(0, len(positions), 100)])
 
 
-def choose_moves(moves, scores, max_loss):
+def look_ahead(moves, scores):
+    """Return the scores with refutations: a position is at least as good as its best known move."""
+    values = {}
+
+    def value(position, path):
+        if position not in values:
+            best = scores[position]
+            for move in moves.get(position, ()):
+                child = after(position, move)
+                if child not in path:
+                    best = max(best, -value(child, path | {child}))
+            values[position] = best
+        return values[position]
+
+    for position in moves:
+        value(position, {position})
+    return values
+
+
+def choose_moves(moves, scores, max_loss, max_behind):
     """Return {position: {move: weight from 1 to 65535}}."""
     book = {}
+    scores = {**scores, **look_ahead(moves, scores)}
     for position, known in moves.items():
         # the best move may be one that no named line plays
         values = {move: -scores[after(position, move)] for move in known}
@@ -70,7 +90,7 @@ def choose_moves(moves, scores, max_loss):
         good = {}
         for move, lines in known.items():
             loss = best - values[move]
-            if loss <= max_loss:
+            if loss <= max_loss and values[move] >= -max_behind:
                 # the square root keeps rare openings in play, and a worse move is played less often
                 good[move] = math.sqrt(lines) * math.exp(-loss / 20)
         if good:
@@ -107,10 +127,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("lines", nargs="+", help="the .tsv files of lichess-org/chess-openings")
     parser.add_argument("--engine", help="UCI engine that checks the moves")
-    parser.add_argument("--nodes", type=int, default=80000, help="how long it thinks about a position")
+    parser.add_argument("--nodes", type=int, default=250000, help="how long it thinks about a position")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--scores", default="scores.json", help="where the scores are kept")
     parser.add_argument("--max-loss", type=int, default=45, help="centipawns a move may be worse than the best one")
+    parser.add_argument("--max-behind", type=int, default=60, help="centipawns the side that moves may be behind")
     parser.add_argument("--out", default="books/toto-book.bin")
     options = parser.parse_args()
 
@@ -121,9 +142,10 @@ def main():
     if missing:
         if not options.engine:
             parser.error(f"{len(missing)} positions have no score, --engine is needed")
-        scores.update(score_positions(missing, options.engine, options.nodes, options.workers))
-        Path(options.scores).write_text(json.dumps(scores))
-    book = choose_moves(moves, scores, options.max_loss)
+        for part in score_positions(missing, options.engine, options.nodes, options.workers):
+            scores.update(part)
+            Path(options.scores).write_text(json.dumps(scores))
+    book = choose_moves(moves, scores, options.max_loss, options.max_behind)
     print(f"{write_book(book, options.out)} moves in {len(book)} positions")
 
 
