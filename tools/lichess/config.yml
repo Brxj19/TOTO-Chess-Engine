@@ -36,6 +36,7 @@ engine:
 
 move_overhead: 1000                # milliseconds kept for the way to Lichess and back
 abort_time: 30
+quit_after_all_games_finish: true  # Ctrl+C lets TOTO finish its game first
 
 challenge:
   concurrency: 1                   # TOTO uses one processor core for each game

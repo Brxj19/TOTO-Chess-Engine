@@ -81,10 +81,9 @@ run() {
     export LICHESS_BOT_TOKEN
     LICHESS_BOT_TOKEN="$(cat "$TOKEN_FILE")"
     cd "$BOT"
-    # A Mac that falls asleep would lose its game.
-    local awake=()
-    if command -v caffeinate >/dev/null; then awake=(caffeinate -i); fi
-    exec ${awake[@]+"${awake[@]}"} "$BOT/venv/bin/python" lichess-bot.py --config "$CONFIG" "$@"
+    # A Mac that falls asleep would lose its game. This ends together with the bot, which keeps the number of this process.
+    if command -v caffeinate >/dev/null; then caffeinate -i -w $$ & fi
+    exec "$BOT/venv/bin/python" lichess-bot.py --config "$CONFIG" "$@"
 }
 
 upgrade() {

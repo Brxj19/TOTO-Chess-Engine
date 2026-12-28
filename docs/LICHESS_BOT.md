@@ -38,7 +38,7 @@ tools/lichess/bot.sh start                    # wait for challenges
 tools/lichess/bot.sh start --find-opponents   # and challenge other bots after 5 minutes without a game
 ```
 
-`Ctrl+C` stops it, also in the middle of a game, which TOTO then loses on time. Wait for the end of the game first.
+`Ctrl+C` stops it. TOTO finishes its game first.
 TOTO is online only while the program runs. On a Mac the script keeps the computer awake, but the lid has to stay open.
 
 To play against TOTO, open its page on Lichess with your own account and choose **Challenge to a game**.
