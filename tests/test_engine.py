@@ -344,18 +344,30 @@ class TimeControl(EngineTestCase):
         self.assertLess(time.monotonic() - start, 1)
 
     def test_a_clear_move_takes_less_time_than_an_open_position(self):
-        clock = "wtime 30000 btime 30000"
+        def total_time(positions):
+            total = 0
+            for fen, expected in positions:
+                self.engine.ask("ucinewgame\nisready", "readyok")
+                self.engine.send("position fen " + fen)
+                start = time.monotonic()
+                move, _ = self.engine.go("wtime 30000 btime 30000")
+                total += time.monotonic() - start
+                if expected:
+                    self.assertEqual(move, expected)
+            return total
+
+        # A search ends only after a whole depth, so one position alone is a matter of luck
         # The queen can be taken for nothing
-        self.engine.send("position fen 4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1")
-        start = time.monotonic()
-        move, _ = self.engine.go(clock)
-        clear = time.monotonic() - start
-        self.assertEqual(move, "e4d5")
-        # A middlegame with many good moves
-        self.engine.send("position fen r2q1rk1/1b1nbppp/pp1ppn2/8/2PNP3/1PN1B3/P1Q1BPPP/2R2RK1 w - - 0 13")
-        start = time.monotonic()
-        self.engine.go(clock)
-        self.assertLess(clear, time.monotonic() - start)
+        clear = total_time([
+            ("4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1", "e4d5"),
+            ("r3k2r/ppp2ppp/2n2n2/3q4/3P4/2N2N2/PPP2PPP/R2QK2R w KQkq - 0 10", "c3d5"),
+        ])
+        # Middlegames with many good moves
+        open_positions = total_time([
+            ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", None),
+            ("r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8", None),
+        ])
+        self.assertLess(clear, open_positions)
 
     def test_the_clock_lasts_for_a_whole_game(self):
         left = 2.0
