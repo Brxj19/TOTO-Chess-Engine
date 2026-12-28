@@ -643,11 +643,25 @@ U64 castle_keys[16];
 // random side key
 U64 side_key;
 
+/*
+    Random numbers for the hash keys (splitmix64). The generator above must not make them: it has
+    only 32 bits of state and works with XOR alone, as hash keys do, so all keys made of its numbers
+    hold just 32 bits of information. Different positions then share a key in every longer search.
+*/
+static U64 next_key(U64 *state)
+{
+    U64 number = *state += 0x9e3779b97f4a7c15ULL;
+    
+    number = (number ^ (number >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    number = (number ^ (number >> 27)) * 0x94d049bb133111ebULL;
+    return number ^ (number >> 31);
+}
+
 // init random hash keys
 void init_random_keys()
 {
-    // update pseudo random number state
-    random_state = 1804289383;
+    // any fixed start value
+    U64 state = 1804289383;
 
     // loop over piece codes
     for (int piece = P; piece <= k; piece++)
@@ -655,21 +669,21 @@ void init_random_keys()
         // loop over board squares
         for (int square = 0; square < 64; square++)
             // init random piece keys
-            piece_keys[piece][square] = get_random_U64_number();
+            piece_keys[piece][square] = next_key(&state);
     }
     
     // loop over board squares
     for (int square = 0; square < 64; square++)
         // init random enpassant keys
-        enpassant_keys[square] = get_random_U64_number();
+        enpassant_keys[square] = next_key(&state);
     
     // loop over castling keys
     for (int index = 0; index < 16; index++)
         // init castling keys
-        castle_keys[index] = get_random_U64_number();
+        castle_keys[index] = next_key(&state);
         
     // init random side key
-    side_key = get_random_U64_number();
+    side_key = next_key(&state);
 }
 
 // generate "almost" unique position ID aka hash key from scratch
@@ -2760,9 +2774,25 @@ static inline int evaluate_stockfish_backend(int *pieces, int *squares)
     return stockfishNnueLoaded ? evaluate_nnue(side, pieces, squares) : evaluate_material();
 }
 
-// position evaluation
-static inline int evaluate()
+// score of the position by the network, for the side to move
+static int network_score()
 {    
+    int nnue_score;
+    
+    // TOTO's own network needs no list of pieces
+    if (evalBackend == eval_backend_tce)
+    {
+        if (evaluate_tce_nnue_backend(&nnue_score) == 0)
+            return nnue_score;
+        
+        if (!tceNnueFallbackWarned)
+        {
+            printf("info string TCE NNUE unavailable, falling back to Stockfish NNUE\n");
+            fflush(stdout);
+            tceNnueFallbackWarned = 1;
+        }
+    }
+    
     // current pieces bitboard copy
     U64 bitboard;
     
@@ -2846,29 +2876,35 @@ static inline int evaluate()
     pieces[index] = 0;
     squares[index] = 0;
     
-    int nnue_score;
+    return evaluate_stockfish_backend(pieces, squares);
+}
 
-    if (evalBackend == eval_backend_tce)
-    {
-        if (evaluate_tce_nnue_backend(&nnue_score))
-        {
-            if (!tceNnueFallbackWarned)
-            {
-                printf("info string TCE NNUE unavailable, falling back to Stockfish NNUE\n");
-                fflush(stdout);
-                tceNnueFallbackWarned = 1;
-            }
-            nnue_score = evaluate_stockfish_backend(pieces, squares);
-        }
-    }
+/*
+    The search comes back to many positions, and a network needs much longer than a look into
+    a table. An entry holds the upper 48 bits of the hash key and the score in the lower 16 bits.
+    The place in the table gives the other bits of the key.
+*/
+#define eval_cache_bits 18
+static U64 eval_cache[1 << eval_cache_bits];
+
+// position evaluation
+static inline int evaluate()
+{
+    U64 *entry = &eval_cache[hash_key & ((1 << eval_cache_bits) - 1)];
+    int nnue_score;
+    
+    if ((*entry ^ hash_key) >> 16 == 0)
+        nnue_score = (int16_t)(*entry & 0xffff);
     else
     {
-        nnue_score = evaluate_stockfish_backend(pieces, squares);
+        nnue_score = network_score();
+        
+        // a network must never report a mate
+        if (nnue_score > eval_limit) nnue_score = eval_limit;
+        if (nnue_score < -eval_limit) nnue_score = -eval_limit;
+        
+        *entry = (hash_key & ~0xffffULL) | (uint16_t)nnue_score;
     }
-
-    // a network must never report a mate
-    if (nnue_score > eval_limit) nnue_score = eval_limit;
-    if (nnue_score < -eval_limit) nnue_score = -eval_limit;
 
     /*
         We need to make sure that fifty rule move counter gives a penalty
@@ -3022,6 +3058,9 @@ void clear_hash_table()
         hash_entry->score = 0;
         hash_entry->best_move = 0;
     }
+    
+    // the scores may come from another network
+    memset(eval_cache, 0, sizeof(eval_cache));
 }
 
 // dynamically allocate memory for hash table
@@ -3667,8 +3706,8 @@ static inline int negamax(int alpha, int beta, int depth)
     // legal moves counter
     int legal_moves = 0;
     
-    // get static evaluation score
-	int static_eval = evaluate();
+    // get static evaluation score, where the pruning below looks at it
+	int static_eval = (depth <= 3 && !pv_node && !in_check) ? evaluate() : 0;
     
     // evaluation pruning / static null move pruning
 	if (depth < 3 && !pv_node && !in_check && abs(beta) < mate_score)

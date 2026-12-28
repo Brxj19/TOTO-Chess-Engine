@@ -335,6 +335,25 @@ class Uci(EngineTestCase):
         self.assertIn("black", board)
         self.assertIn("a b c d e f g h", board)
 
+    def test_hash_keys_are_independent(self):
+        # XOR of a few keys must not give another one, or different positions count as the same
+        basis = {}
+        for square in range(64):
+            for piece in "NB":
+                if square in (0, 63):
+                    continue
+                cells = [""] * 64
+                cells[0], cells[63], cells[square] = "k", "K", piece
+                rows = ["".join(c or "1" for c in cells[i:i + 8]) for i in range(0, 64, 8)]
+                self.engine.send(f"position fen {'/'.join(rows)} w - - 0 1")
+                line = self.engine.ask("d", "     Hash key:")[-1]
+                key = int(line.split()[-1], 16)
+                while key and key.bit_length() in basis:
+                    key ^= basis[key.bit_length()]
+                if key:
+                    basis[key.bit_length()] = key
+        self.assertGreaterEqual(len(basis), 60)
+
     def test_go_without_position(self):
         self.assertNotEqual(self.engine.go("depth 3")[0], "(none)")
 

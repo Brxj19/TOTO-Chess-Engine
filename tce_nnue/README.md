@@ -30,4 +30,9 @@ make check-tcennue-infer \
   VECTORS=tools/nnue_train/test_vectors/inference_sample.json
 ```
 
-The next runtime stage is performance work after strength validation: keep scalar parity stable, then consider incremental accumulators.
+How the engine keeps it fast:
+
+- each accumulator is updated from the last one with the same king square, so only a few pieces change;
+- inputs that are 0 after the limit to 0..1 are skipped in both hidden layers;
+- `evaluate()` in `toto.c` keeps the scores of 262,144 positions, because the search comes back to many of them. This helps
+  the Stockfish network too.
