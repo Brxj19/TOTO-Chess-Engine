@@ -79,6 +79,9 @@ The second run on 2026-12-28 did that with 14 files. Matches of 100 games agains
 per second as the Stockfish network. Its training error (0.0135) is well below the validation error, so more positions
 should help more than longer training. The Stockfish network stays the default.
 
+After the engine learned to remember scores and to work out the network faster, both networks look at more positions per
+second. `clipped` then scored +19 =18 -63 with 0.1 seconds per move, 28% of the points instead of 15.5%.
+
 ## Why Opening Suites Matter
 
 The Cute Chess match repeated very similar games because no opening suite or book was used. Deterministic engines starting from the same position often choose the same moves, so repeated games do not give enough variety.

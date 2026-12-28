@@ -39,7 +39,9 @@ typedef struct {
     int32_t *cache_values;
     int32_t *white_acc;
     int32_t *black_acc;
-    int *active;            /* numbers of the accumulator values above 0 */
+    uint16_t *active;       /* numbers of the inputs above 0 */
+    uint16_t places[256][8];    /* for eight inputs: which are above 0, one after another */
+    uint8_t *above;         /* 1 for each input above 0 */
     float *hidden1_input;
     float *hidden1_output;
     float *hidden2_output;
@@ -109,20 +111,45 @@ static int turn_layer(DenseLayer *layer)
     return 0;
 }
 
-/* Adds one side's half of the turned first layer to the outputs, with the accumulator limited to 0..1.
-   Most values are 0 after that. They cost nothing here, which makes this much faster than a full layer. */
-static void add_clipped_accumulator(const DenseLayer *layer, int first_input, const int32_t *accumulator,
-                                    int half_dim, float scale, float *restrict output)
+/* Writes the numbers of the inputs above 0 to active, which has room for them and 7 more. No step depends
+   on a guess of the processor: the inputs follow no pattern, and wrong guesses would cost most of the time. */
+static int find_active(const float *input, int input_count, uint16_t *restrict active)
+{
+    uint8_t *restrict above = network.above;
+    int count = 0, i = 0;
+
+    for (int k = 0; k < input_count; k++)
+        above[k] = input[k] > 0.0f;
+
+    for (; i + 8 <= input_count; i += 8) {
+        const uint16_t first = (uint16_t)i;
+        const uint16_t *places;
+        uint64_t eight;
+
+        /* the multiplication gathers the eight bytes of 0 or 1 as bits in the highest byte */
+        memcpy(&eight, above + i, sizeof(eight));
+        places = network.places[(eight * 0x0102040810204080ULL) >> 56];
+        for (int k = 0; k < 8; k++)
+            active[count + k] = (uint16_t)(first + places[k]);
+        count += __builtin_popcountll(eight);
+    }
+    for (; i < input_count; i++) {
+        active[count] = (uint16_t)i;
+        count += input[i] > 0.0f;
+    }
+    return count;
+}
+
+/* Adds inputs times their weights to the outputs of a turned layer. Many inputs are 0 after they were
+   limited to 0..1. They cost nothing here, which makes this much faster than a full layer. */
+static void add_inputs(const DenseLayer *layer, int first_input, const float *input, int input_count,
+                       float *restrict output)
 {
     const int outputs = layer->outputs;
     const float *weights = layer->weights + (size_t)first_input * (size_t)outputs;
-    int *active = network.active;
-    int count = 0, n = 0;
-
-    for (int i = 0; i < half_dim; i++) {
-        active[count] = i;
-        count += accumulator[i] > 0;
-    }
+    uint16_t *active = network.active;
+    const int count = find_active(input, input_count, active);
+    int n = 0;
 
     /* four at a time, to read and write the outputs less often */
     for (; n + 4 <= count; n += 4) {
@@ -130,17 +157,15 @@ static void add_clipped_accumulator(const DenseLayer *layer, int first_input, co
         const float *b = weights + (size_t)active[n + 1] * (size_t)outputs;
         const float *c = weights + (size_t)active[n + 2] * (size_t)outputs;
         const float *d = weights + (size_t)active[n + 3] * (size_t)outputs;
-        const float va = clipped_relu((float)accumulator[active[n]] * scale);
-        const float vb = clipped_relu((float)accumulator[active[n + 1]] * scale);
-        const float vc = clipped_relu((float)accumulator[active[n + 2]] * scale);
-        const float vd = clipped_relu((float)accumulator[active[n + 3]] * scale);
+        const float va = input[active[n]], vb = input[active[n + 1]];
+        const float vc = input[active[n + 2]], vd = input[active[n + 3]];
 
         for (int row = 0; row < outputs; row++)
             output[row] += a[row] * va + b[row] * vb + c[row] * vc + d[row] * vd;
     }
     for (; n < count; n++) {
         const float *a = weights + (size_t)active[n] * (size_t)outputs;
-        const float va = clipped_relu((float)accumulator[active[n]] * scale);
+        const float va = input[active[n]];
 
         for (int row = 0; row < outputs; row++)
             output[row] += a[row] * va;
@@ -176,13 +201,15 @@ int tce_nnue_network_prepare(void)
         !prepare_layer(&network.hidden2, hidden1_dim, hidden2_dim,
                        TCE_NNUE_TENSOR_HIDDEN2_WEIGHT, scales->hidden2_weight,
                        TCE_NNUE_TENSOR_HIDDEN2_BIAS, scales->hidden2_bias) &&
+        !turn_layer(&network.hidden2) &&
         !prepare_layer(&network.output, hidden2_dim, 1,
                        TCE_NNUE_TENSOR_OUTPUT_WEIGHT, scales->output_weight,
                        TCE_NNUE_TENSOR_OUTPUT_BIAS, scales->output_bias) &&
         (network.cache_values = (int32_t *)calloc((size_t)half_dim * 2 * 64, sizeof(int32_t))) &&
         (network.white_acc = (int32_t *)malloc((size_t)half_dim * sizeof(int32_t))) &&
         (network.black_acc = (int32_t *)malloc((size_t)half_dim * sizeof(int32_t))) &&
-        (network.active = (int *)malloc((size_t)half_dim * sizeof(int))) &&
+        (network.active = (uint16_t *)malloc((size_t)((half_dim > hidden1_dim ? half_dim : hidden1_dim) + 7) * sizeof(uint16_t))) &&
+        (network.above = (uint8_t *)malloc((size_t)(half_dim > hidden1_dim ? half_dim : hidden1_dim))) &&
         (network.hidden1_input = (float *)malloc((size_t)half_dim * 2 * sizeof(float))) &&
         (network.hidden1_output = (float *)malloc((size_t)hidden1_dim * sizeof(float))) &&
         (network.hidden2_output = (float *)malloc((size_t)hidden2_dim * sizeof(float)));
@@ -192,6 +219,11 @@ int tce_nnue_network_prepare(void)
         tce_nnue_network_free();
         return 1;
     }
+
+    for (int above = 0; above < 256; above++)
+        for (int k = 0, count = 0; k < 8; k++)
+            if (above >> k & 1)
+                network.places[above][count++] = (uint16_t)k;
 
     /* an empty board has an accumulator of zeros */
     for (int i = 0; i < 2 * 64; i++)
@@ -211,6 +243,7 @@ void tce_nnue_network_free(void)
     free(network.white_acc);
     free(network.black_acc);
     free(network.active);
+    free(network.above);
     free(network.hidden1_input);
     free(network.hidden1_output);
     free(network.hidden2_output);
@@ -225,26 +258,31 @@ static int score_from_accumulators(const int32_t *stm_acc, const int32_t *opp_ac
     float output;
 
     if (network.clipped) {
+        const float scale = network.accumulator_scale;
+        float *restrict input = network.hidden1_input;
+
+        for (int i = 0; i < half_dim; i++)
+            input[i] = clipped_relu((float)stm_acc[i] * scale);
+        for (int i = 0; i < half_dim; i++)
+            input[half_dim + i] = clipped_relu((float)opp_acc[i] * scale);
         memcpy(network.hidden1_output, network.hidden1.bias, (size_t)network.hidden1.outputs * sizeof(float));
-        add_clipped_accumulator(&network.hidden1, 0, stm_acc, half_dim,
-                                network.accumulator_scale, network.hidden1_output);
-        add_clipped_accumulator(&network.hidden1, half_dim, opp_acc, half_dim,
-                                network.accumulator_scale, network.hidden1_output);
-        for (int row = 0; row < network.hidden1.outputs; row++)
-            network.hidden1_output[row] = clipped_relu(network.hidden1_output[row]);
+        add_inputs(&network.hidden1, 0, input, half_dim, network.hidden1_output);
+        add_inputs(&network.hidden1, half_dim, input + half_dim, half_dim, network.hidden1_output);
     } else {
         for (int i = 0; i < half_dim; i++) {
             network.hidden1_input[i] = (float)stm_acc[i];
             network.hidden1_input[half_dim + i] = (float)opp_acc[i];
         }
         for (int row = 0; row < network.hidden1.outputs; row++)
-            network.hidden1_output[row] =
-                clipped_relu(layer_output(&network.hidden1, row, network.hidden1_input));
+            network.hidden1_output[row] = layer_output(&network.hidden1, row, network.hidden1_input);
     }
+    for (int row = 0; row < network.hidden1.outputs; row++)
+        network.hidden1_output[row] = clipped_relu(network.hidden1_output[row]);
 
+    memcpy(network.hidden2_output, network.hidden2.bias, (size_t)network.hidden2.outputs * sizeof(float));
+    add_inputs(&network.hidden2, 0, network.hidden1_output, network.hidden2.inputs, network.hidden2_output);
     for (int row = 0; row < network.hidden2.outputs; row++)
-        network.hidden2_output[row] =
-            clipped_relu(layer_output(&network.hidden2, row, network.hidden1_output));
+        network.hidden2_output[row] = clipped_relu(network.hidden2_output[row]);
 
     output = layer_output(&network.output, 0, network.hidden2_output) * (float)header->target_scale;
 

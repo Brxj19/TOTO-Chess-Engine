@@ -74,6 +74,12 @@ known results. Everything listed as fixed was fixed together with this document.
 | 43 | Blunder extraction used `node.comment`, removed from current python-chess | Script crashed |
 | 44 | `benchmark_positions.fen` had an illegal position | Meaningless benchmark row |
 
+## Found later
+
+| # | Bug | Effect |
+|---|-----|--------|
+| 45 | Hash keys made with a generator that has 32 bits of state and only uses XOR | Keys held 32 bits of information instead of 64, so different positions shared a key and got each other's scores |
+
 ## Known, not fixed
 
 - `EvalBackend` defaults to `tce`, but there is no `.tcennue` network in the repository, so the
