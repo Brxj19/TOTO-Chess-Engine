@@ -15,9 +15,16 @@
 typedef struct {
     int inputs;
     int outputs;
-    float *weights;     /* one row of inputs for each output */
+    float *weights;     /* one row of inputs for each output, the other way round when turned */
     float *bias;
 } DenseLayer;
+
+/* The last accumulator of one side with its king on one square, and the pieces it was made from.
+   The next position with the king there differs by a few pieces only, and those are all that changes. */
+typedef struct {
+    uint64_t pieces[12];
+    int32_t *values;
+} CachedAccumulator;
 
 /* The dense layers as real numbers, because the compiler can vectorize those.
    The engine searches with one thread, so the work arrays are kept here too. */
@@ -28,8 +35,11 @@ typedef struct {
     DenseLayer hidden1;
     DenseLayer hidden2;
     DenseLayer output;
+    CachedAccumulator cache[2][64];     /* [side][king square], both seen from that side */
+    int32_t *cache_values;
     int32_t *white_acc;
     int32_t *black_acc;
+    int *active;            /* numbers of the accumulator values above 0 */
     float *hidden1_input;
     float *hidden1_output;
     float *hidden2_output;
@@ -83,6 +93,60 @@ static float layer_output(const DenseLayer *layer, int row, const float *input)
     return sum;
 }
 
+/* Stores the weights of one input next to each other instead of those of one output. */
+static int turn_layer(DenseLayer *layer)
+{
+    float *turned = (float *)malloc((size_t)layer->inputs * (size_t)layer->outputs * sizeof(float));
+
+    if (!turned)
+        return 1;
+    for (int row = 0; row < layer->outputs; row++)
+        for (int i = 0; i < layer->inputs; i++)
+            turned[(size_t)i * (size_t)layer->outputs + (size_t)row] =
+                layer->weights[(size_t)row * (size_t)layer->inputs + (size_t)i];
+    free(layer->weights);
+    layer->weights = turned;
+    return 0;
+}
+
+/* Adds one side's half of the turned first layer to the outputs, with the accumulator limited to 0..1.
+   Most values are 0 after that. They cost nothing here, which makes this much faster than a full layer. */
+static void add_clipped_accumulator(const DenseLayer *layer, int first_input, const int32_t *accumulator,
+                                    int half_dim, float scale, float *restrict output)
+{
+    const int outputs = layer->outputs;
+    const float *weights = layer->weights + (size_t)first_input * (size_t)outputs;
+    int *active = network.active;
+    int count = 0, n = 0;
+
+    for (int i = 0; i < half_dim; i++) {
+        active[count] = i;
+        count += accumulator[i] > 0;
+    }
+
+    /* four at a time, to read and write the outputs less often */
+    for (; n + 4 <= count; n += 4) {
+        const float *a = weights + (size_t)active[n] * (size_t)outputs;
+        const float *b = weights + (size_t)active[n + 1] * (size_t)outputs;
+        const float *c = weights + (size_t)active[n + 2] * (size_t)outputs;
+        const float *d = weights + (size_t)active[n + 3] * (size_t)outputs;
+        const float va = clipped_relu((float)accumulator[active[n]] * scale);
+        const float vb = clipped_relu((float)accumulator[active[n + 1]] * scale);
+        const float vc = clipped_relu((float)accumulator[active[n + 2]] * scale);
+        const float vd = clipped_relu((float)accumulator[active[n + 3]] * scale);
+
+        for (int row = 0; row < outputs; row++)
+            output[row] += a[row] * va + b[row] * vb + c[row] * vc + d[row] * vd;
+    }
+    for (; n < count; n++) {
+        const float *a = weights + (size_t)active[n] * (size_t)outputs;
+        const float va = clipped_relu((float)accumulator[active[n]] * scale);
+
+        for (int row = 0; row < outputs; row++)
+            output[row] += a[row] * va;
+    }
+}
+
 int tce_nnue_network_prepare(void)
 {
     const TceNnueFileHeader *header = tce_nnue_loader_header();
@@ -108,14 +172,17 @@ int tce_nnue_network_prepare(void)
         !prepare_layer(&network.hidden1, half_dim * 2, hidden1_dim,
                        TCE_NNUE_TENSOR_HIDDEN1_WEIGHT, input_scale,
                        TCE_NNUE_TENSOR_HIDDEN1_BIAS, scales->hidden1_bias) &&
+        !(network.clipped && turn_layer(&network.hidden1)) &&
         !prepare_layer(&network.hidden2, hidden1_dim, hidden2_dim,
                        TCE_NNUE_TENSOR_HIDDEN2_WEIGHT, scales->hidden2_weight,
                        TCE_NNUE_TENSOR_HIDDEN2_BIAS, scales->hidden2_bias) &&
         !prepare_layer(&network.output, hidden2_dim, 1,
                        TCE_NNUE_TENSOR_OUTPUT_WEIGHT, scales->output_weight,
                        TCE_NNUE_TENSOR_OUTPUT_BIAS, scales->output_bias) &&
+        (network.cache_values = (int32_t *)calloc((size_t)half_dim * 2 * 64, sizeof(int32_t))) &&
         (network.white_acc = (int32_t *)malloc((size_t)half_dim * sizeof(int32_t))) &&
         (network.black_acc = (int32_t *)malloc((size_t)half_dim * sizeof(int32_t))) &&
+        (network.active = (int *)malloc((size_t)half_dim * sizeof(int))) &&
         (network.hidden1_input = (float *)malloc((size_t)half_dim * 2 * sizeof(float))) &&
         (network.hidden1_output = (float *)malloc((size_t)hidden1_dim * sizeof(float))) &&
         (network.hidden2_output = (float *)malloc((size_t)hidden2_dim * sizeof(float)));
@@ -125,6 +192,10 @@ int tce_nnue_network_prepare(void)
         tce_nnue_network_free();
         return 1;
     }
+
+    /* an empty board has an accumulator of zeros */
+    for (int i = 0; i < 2 * 64; i++)
+        network.cache[i / 64][i % 64].values = network.cache_values + (size_t)i * (size_t)half_dim;
     return 0;
 }
 
@@ -136,12 +207,109 @@ void tce_nnue_network_free(void)
         free(layers[i]->weights);
         free(layers[i]->bias);
     }
+    free(network.cache_values);
     free(network.white_acc);
     free(network.black_acc);
+    free(network.active);
     free(network.hidden1_input);
     free(network.hidden1_output);
     free(network.hidden2_output);
     memset(&network, 0, sizeof(network));
+}
+
+/* The score from the accumulators of the side to move and of the opponent. */
+static int score_from_accumulators(const int32_t *stm_acc, const int32_t *opp_acc,
+                                   const TceNnueFileHeader *header)
+{
+    int half_dim = (int)header->half_dim;
+    float output;
+
+    if (network.clipped) {
+        memcpy(network.hidden1_output, network.hidden1.bias, (size_t)network.hidden1.outputs * sizeof(float));
+        add_clipped_accumulator(&network.hidden1, 0, stm_acc, half_dim,
+                                network.accumulator_scale, network.hidden1_output);
+        add_clipped_accumulator(&network.hidden1, half_dim, opp_acc, half_dim,
+                                network.accumulator_scale, network.hidden1_output);
+        for (int row = 0; row < network.hidden1.outputs; row++)
+            network.hidden1_output[row] = clipped_relu(network.hidden1_output[row]);
+    } else {
+        for (int i = 0; i < half_dim; i++) {
+            network.hidden1_input[i] = (float)stm_acc[i];
+            network.hidden1_input[half_dim + i] = (float)opp_acc[i];
+        }
+        for (int row = 0; row < network.hidden1.outputs; row++)
+            network.hidden1_output[row] =
+                clipped_relu(layer_output(&network.hidden1, row, network.hidden1_input));
+    }
+
+    for (int row = 0; row < network.hidden2.outputs; row++)
+        network.hidden2_output[row] =
+            clipped_relu(layer_output(&network.hidden2, row, network.hidden1_output));
+
+    output = layer_output(&network.output, 0, network.hidden2_output) * (float)header->target_scale;
+
+    /* an extreme network output must not overflow the integer score */
+    if (output > TCE_NNUE_MAX_CP)
+        output = TCE_NNUE_MAX_CP;
+    if (output < -TCE_NNUE_MAX_CP)
+        output = -TCE_NNUE_MAX_CP;
+
+    return (int)lroundf(output);
+}
+
+static int lowest_square(uint64_t squares)
+{
+    return __builtin_ctzll(squares);
+}
+
+static const int32_t *updated_accumulator(const uint64_t pieces[12], int perspective,
+                                          const TceNnueFileHeader *header)
+{
+    const int16_t *ft_weight = (const int16_t *)tensor_ptr(TCE_NNUE_TENSOR_FT_WEIGHT);
+    const int half_dim = (int)header->half_dim;
+    const int flip = perspective == 0 ? 0 : 63;
+    const int king = lowest_square(pieces[perspective == 0 ? 5 : 11]) ^ flip;
+    CachedAccumulator *cached = &network.cache[perspective][king];
+    int32_t *values = cached->values;
+
+    for (int piece = 0; piece < 12; piece++) {
+        const int type = (piece + (perspective == 0 ? 0 : 6)) % 12;
+        uint64_t changed = pieces[piece] ^ cached->pieces[piece];
+
+        if (piece % 6 == 5 && !network.clipped)
+            continue; /* the first version of the format has no king features */
+
+        while (changed) {
+            const int square = lowest_square(changed);
+            const int feature = (king * 12 + type) * 64 + (square ^ flip);
+            const int16_t *row = ft_weight + (size_t)feature * (size_t)half_dim;
+
+            if (pieces[piece] >> square & 1) {
+                for (int i = 0; i < half_dim; i++)
+                    values[i] += row[i];
+            } else {
+                for (int i = 0; i < half_dim; i++)
+                    values[i] -= row[i];
+            }
+            changed &= changed - 1;
+        }
+        cached->pieces[piece] = pieces[piece];
+    }
+    return values;
+}
+
+int tce_nnue_evaluate_board(const uint64_t pieces[12], int side_to_move, int *out_cp)
+{
+    const TceNnueFileHeader *header = tce_nnue_loader_header();
+    const int32_t *accumulators[2];
+
+    if (!network.ready || !header || !pieces[5] || !pieces[11])
+        return 1;
+
+    accumulators[0] = updated_accumulator(pieces, 0, header);
+    accumulators[1] = updated_accumulator(pieces, 1, header);
+    *out_cp = score_from_accumulators(accumulators[side_to_move], accumulators[!side_to_move], header);
+    return 0;
 }
 
 int tce_nnue_evaluate_sparse(
@@ -158,7 +326,6 @@ int tce_nnue_evaluate_sparse(
     const int32_t *stm_acc;
     const int32_t *opp_acc;
     int half_dim;
-    float output;
 
     if (!out_cp) {
         fprintf(stderr, "tce_nnue: null output pointer\n");
@@ -189,31 +356,6 @@ int tce_nnue_evaluate_sparse(
 
     stm_acc = side_to_move == 0 ? network.white_acc : network.black_acc;
     opp_acc = side_to_move == 0 ? network.black_acc : network.white_acc;
-    for (int i = 0; i < half_dim; i++) {
-        network.hidden1_input[i] = (float)stm_acc[i];
-        network.hidden1_input[half_dim + i] = (float)opp_acc[i];
-    }
-    if (network.clipped)
-        for (int i = 0; i < half_dim * 2; i++)
-            network.hidden1_input[i] =
-                clipped_relu(network.hidden1_input[i] * network.accumulator_scale);
-
-    for (int row = 0; row < network.hidden1.outputs; row++)
-        network.hidden1_output[row] =
-            clipped_relu(layer_output(&network.hidden1, row, network.hidden1_input));
-
-    for (int row = 0; row < network.hidden2.outputs; row++)
-        network.hidden2_output[row] =
-            clipped_relu(layer_output(&network.hidden2, row, network.hidden1_output));
-
-    output = layer_output(&network.output, 0, network.hidden2_output) * (float)header->target_scale;
-
-    /* an extreme network output must not overflow the integer score */
-    if (output > TCE_NNUE_MAX_CP)
-        output = TCE_NNUE_MAX_CP;
-    if (output < -TCE_NNUE_MAX_CP)
-        output = -TCE_NNUE_MAX_CP;
-
-    *out_cp = (int)lroundf(output);
+    *out_cp = score_from_accumulators(stm_acc, opp_acc, header);
     return 0;
 }
