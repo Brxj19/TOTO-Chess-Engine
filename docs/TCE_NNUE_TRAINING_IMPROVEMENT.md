@@ -32,6 +32,23 @@ All matches had 100 games and 20,000 nodes per move:
 The second network beat the first by +98 =0 -2. The error on positions the network has seen is much smaller (97 cp), so
 more positions are the next step.
 
+## Training On A Google GPU
+
+`notebooks/train_network.ipynb` does the whole job on Google Colab:
+[open it there](https://colab.research.google.com/github/Brxj19/TOTO-Chess-Engine/blob/main/notebooks/train_network.ipynb),
+choose a T4 GPU and run all cells. It takes positions from Lichess's free collection (416 million, scored by Stockfish),
+packs them, trains, and saves `toto.tcennue` in Google Drive. After a disconnect it goes on from the last save.
+
+The two steps also work on their own:
+
+```sh
+python3 tools/nnue_train/packed_positions.py --input data_0000.parquet --output-dir data/packed
+python3 tools/nnue_train/train_packed.py --data data/packed/*.npz --output-dir data/run
+```
+
+`packed_positions.py` keeps quiet positions only: no mates, no captures or promotions as best move, no scores above 20
+pawns, and at least depth 16. It stops when the scores do not fit the pieces on the board.
+
 ## Why Opening Suites Matter
 
 The Cute Chess match repeated very similar games because no opening suite or book was used. Deterministic engines starting from the same position often choose the same moves, so repeated games do not give enough variety.

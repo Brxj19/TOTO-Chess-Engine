@@ -112,5 +112,105 @@ class SelfPlay(unittest.TestCase):
             self.assertLess(abs(int(row["eval_cp"])), 30001)
 
 
+@unittest.skipUnless(importlib.util.find_spec("pyarrow") and importlib.util.find_spec("numpy"), "needs PyArrow")
+class PackedPositions(unittest.TestCase):
+    ROWS = [
+        # position, best line, depth, score for White, mate
+        ("4k3/8/8/8/8/8/P7/4K2R w - -", "a2a4 e8e7", 30, 600, None),       # the best line of the deepest search
+        ("4k3/8/8/8/8/8/P7/4K2R w - -", "a2a3 e8e7", 30, 590, None),
+        ("4k3/8/8/8/8/8/P7/4K2R w - -", "e1e2 e8e7", 20, 900, None),
+        ("r3k3/p7/8/8/8/8/8/4K3 b - -", "a7a6 e1e2", 30, -580, None),
+        ("r3k3/p7/8/8/8/8/8/4K3 b - -", "a7a5 e1e2", 30, -610, None),
+        ("4k3/8/8/3p4/4P3/8/8/4K3 w - -", "e4d5 e8e7", 30, 400, None),     # a capture
+        ("4k3/8/8/3pP3/8/8/8/4K3 w - d6", "e5d6 e8d7", 30, 50, None),      # en passant
+        ("4k3/P7/8/8/8/8/8/4K3 w - -", "a7a8q e8e7", 30, 900, None),       # a promotion
+        ("4k3/8/8/8/8/8/8/4K2R w K -", "e1h1 e8e7", 30, 600, None),        # castling
+        ("4k3/8/8/8/8/8/8/R3K2R w - -", "a1a7 e8f8", 30, None, 2),
+        ("4k3/8/8/8/8/8/8/3QK3 w - -", "d1d4 e8e7", 30, 5000, None),       # decided
+        ("4k3/8/8/8/8/8/8/4K1N1 w - -", "g1f3 e8e7", 5, 10, None),         # not searched deeply
+    ]
+
+    def setUp(self):
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.remove, str(TOOLS))
+
+    def pack(self):
+        import packed_positions
+        import pyarrow as pa
+
+        columns = [list(column) for column in zip(*self.ROWS)]
+        types = [pa.string(), pa.string(), pa.uint8(), pa.int16(), pa.int8()]
+        table = pa.table({name: pa.array(values, kind) for name, values, kind
+                          in zip(packed_positions.COLUMNS, columns, types)})
+        return packed_positions.pack_table(packed_positions.load_library(), table, 16, 2000)
+
+    def test_keeps_quiet_positions_with_the_best_line(self):
+        positions = self.pack()
+        self.assertEqual(positions.scores.tolist(), [600, 610])
+        self.assertEqual(positions.black_to_move.tolist(), [0, 1])
+
+    def test_scores_from_the_wrong_side_are_noticed(self):
+        import numpy as np
+        import packed_positions
+
+        positions = self.pack()
+        many = packed_positions.PackedPositions(
+            np.repeat(positions.boards, 200, axis=0), np.repeat(positions.scores, 200),
+            np.repeat(positions.black_to_move, 200))
+        packed_positions.check_scores(many)
+        many.scores[many.black_to_move == 1] *= -1
+        with self.assertRaises(ValueError):
+            packed_positions.check_scores(many)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("chess"),
+                         "needs PyTorch and python-chess")
+    def test_features_are_those_of_the_engine(self):
+        import chess
+        import torch
+        import train_packed
+        from tce_nnue_train.features import extract_features
+
+        white, black, starts = train_packed.features_of(torch.from_numpy(self.pack().boards))
+        for number, fen in enumerate((self.ROWS[0][0], self.ROWS[3][0])):
+            expected = extract_features(chess.Board(fen + " 0 1"))
+            part = slice(starts[number], starts[number + 1])
+            self.assertEqual(sorted(white[part].tolist()), sorted(expected.white))
+            self.assertEqual(sorted(black[part].tolist()), sorted(expected.black))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "needs PyTorch")
+    def test_training_goes_on_after_an_interruption(self):
+        import numpy as np
+        import packed_positions
+        import torch
+
+        positions = self.pack()
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder) / "data.npz"
+            packed_positions.PackedPositions(
+                np.repeat(positions.boards, 50, axis=0), np.repeat(positions.scores, 50),
+                np.repeat(positions.black_to_move, 50)).save(data)
+            command = [sys.executable, TOOLS / "train_packed.py", "--data", data, "--device", "cpu", "--half-dim", "8",
+                       "--batch-size", "10", "--validation", "20", "--epochs", "2", "--save-every", "8"]
+            stop = Path(folder) / "stop.py"
+            # Ends the program right after its first save
+            stop.write_text("import os, sys\nsys.argv.pop(0)\nsys.path.insert(0, os.path.dirname(sys.argv[0]))\n"
+                            "import train_packed\nsave = train_packed.save\n"
+                            "def save_and_stop(path, content):\n    save(path, content)\n"
+                            "    if path.name == 'resume.pt':\n        os._exit(7)\n"
+                            "train_packed.save = save_and_stop\ntrain_packed.main()\n")
+            weights = []
+            for name, interrupted in (("whole", False), ("broken", True)):
+                output = ["--output-dir", Path(folder) / name]
+                if interrupted:
+                    stopped = subprocess.run([command[0], stop, *command[1:], *output], capture_output=True)
+                    self.assertEqual(stopped.returncode, 7, stopped.stderr)
+                done = subprocess.run([*command, *output], capture_output=True, text=True, check=True)
+                self.assertEqual("Going on after batch 8 of 16" in done.stdout, interrupted)
+                saved = torch.load(Path(folder) / name / "network.pt", weights_only=True)
+                weights.append(saved["model_state_dict"])
+        for key, value in weights[0].items():
+            torch.testing.assert_close(weights[1][key], value)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
