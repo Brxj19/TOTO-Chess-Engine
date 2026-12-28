@@ -16,9 +16,12 @@ TOTO
 ├── nnue_eval.c               #stockfish nnue wrapper implementations
 ├── nnue_eval.h               #stockfish nnue wrapper header
 ├── nn-eba324f53044.nnue      #stockfish nnue file
+├── toto-book.bin             #opening book (Polyglot format)
+├── book                      #reads the opening book
 ├── cli                       #"toto": the commands for people
 ├── tce_nnue                  #TCE-owned nnue evaluation
 ├── tools/nnue_train          #TCE-owned nnue training tools
+├── tools/book                #makes the opening book
 ├── tests                     #automated tests
 └── README.md                 # Documentation for the project
 ```
@@ -107,7 +110,24 @@ full screen app for the terminal. Add `tce` as an engine there.
    go perft 5
    eval
    see e4d5   (material won by a capture)
+   bookkey    (key of the position in an opening book)
    ```
+
+## Opening book and Variety
+
+Without them TOTO nearly always plays the same opening. Set them in your chess app, or with `setoption`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `OwnBook` | `true` | Plays the first moves from the opening book, at once |
+| `BookFile` | `toto-book.bin` | Any opening book in the Polyglot format (`.bin`) |
+| `Variety` | `0` (off) | How much worse than the best move a move may be, in hundredths of a pawn. TOTO chooses at random between the moves that are good enough, in the first 12 moves of a game. 10 to 20 is a good start, more makes TOTO weaker |
+
+Both work only in games on the clock (`go wtime ... btime ...`) and in `./toto play`. Analysis always gets the
+best move of a real search.
+
+`toto-book.bin` is made from the [opening names of Lichess](https://github.com/lichess-org/chess-openings) (CC0),
+and Stockfish took out the weak moves. `tools/book/make_book.py` makes it again.
 
 ## Build options
 

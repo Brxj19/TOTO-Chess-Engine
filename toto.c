@@ -33,6 +33,7 @@
 // include NNUE wrapper header
 #include "nnue_eval.h"
 #include "tce_nnue/tce_nnue.h"
+#include "book/book.h"
 
 // define version
 #define version " -1.0 + SF NNUE"
@@ -258,6 +259,15 @@ int ply;
 int fifty;
 
 #define default_eval_file "nn-eba324f53044.nnue"
+
+// opening book, and how much worse a move may be to be played for a change (in centipawns, 0 is off)
+#define default_book_file "toto-book.bin"
+#define variety_moves 12
+int own_book = 1;
+int variety = 0;
+
+// half moves of both sides since the start of the game
+int game_ply = 0;
 
 // each backend remembers its own network, so switching backends never mixes them up
 char stockfishEvalFile[4096] = default_eval_file;
@@ -1690,6 +1700,13 @@ int parse_fen(char *fen)
         }
     }
     
+    // parse the number of the move
+    while (*fen >= '0' && *fen <= '9') fen++;
+    while (*fen == ' ') fen++;
+    
+    int new_game_ply = (*fen >= '1' && *fen <= '9') ? atoi(fen) : 1;
+    new_game_ply = 2 * (((new_game_ply < 1 || new_game_ply > 10000) ? 1 : new_game_ply) - 1) + (new_side == black);
+    
     // keep the current position in case the new one is illegal
     copy_board();
     
@@ -1712,6 +1729,7 @@ int parse_fen(char *fen)
     }
     
     side = new_side;
+    game_ply = new_game_ply;
     castle = new_castle;
     fifty = new_fifty;
     enpassant = no_sq;
@@ -4044,8 +4062,65 @@ static double get_time_factor(int stable_iterations, int score_drop, double best
     return factor * (1.6 - best_move_share);
 }
 
-// search position for the best move
-void search_position(int depth)
+// a random number (splitmix64), another one in every game
+static U64 next_random_number()
+{
+    static U64 state = 0;
+    
+    if (state == 0)
+        state = (U64)get_time_ms() * 0x9e3779b97f4a7c15ULL ^ (U64)(size_t)&state;
+    
+    U64 number = (state += 0x9e3779b97f4a7c15ULL);
+    number = (number ^ (number >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    number = (number ^ (number >> 27)) * 0x94d049bb133111ebULL;
+    return number ^ (number >> 31);
+}
+
+/* Play one of the moves that are nearly as good as the best one, each with the same chance.
+   The moves are tried in a random order until one of them is good enough. */
+static int choose_nearly_best_move(int best_move, int best_score, int depth)
+{
+    // least score that is good enough
+    int wanted = best_score - variety;
+    moves move_list[1];
+    
+    generate_moves(move_list);
+    
+    // new killers and history would do no harm, but following the old PV would
+    follow_pv = 0;
+    score_pv = 0;
+    
+    for (int count = 0; count < move_list->count; count++)
+    {
+        int other = count + (int)(next_random_number() % (U64)(move_list->count - count));
+        int move = move_list->moves[other];
+        move_list->moves[other] = move_list->moves[count];
+        
+        if (move == best_move) return best_move;
+        
+        copy_board();
+        ply++;
+        repetition_index++;
+        repetition_table[repetition_index] = hash_key;
+        
+        int legal = make_move(move, all_moves);
+        int score = legal ? -negamax(-wanted, -wanted + 1, depth - 1) : -infinity;
+        
+        ply--;
+        repetition_index--;
+        if (legal) take_back();
+        
+        // out of time
+        if (stopped) return best_move;
+        
+        if (score >= wanted) return move;
+    }
+    
+    return best_move;
+}
+
+// search position for the best move, "varied" allows a move that is nearly as good
+void search_position(int depth, int varied)
 {
     // search start time
     long long start = get_time_ms();
@@ -4077,6 +4152,8 @@ void search_position(int depth)
     int last_best_move = 0;
     int last_score = 0;
     int stable_iterations = 0;
+    int finished_depth = 0;
+    int finished_score = 0;
     
     // a forced move needs no thinking
     if (softtime && count_legal_moves() == 1)
@@ -4156,6 +4233,9 @@ void search_position(int depth)
             printf("\n");
         }
         
+        finished_depth = current_depth;
+        finished_score = score;
+        
         // playing on the clock: is another iteration worth its time?
         if (softtime && current_depth > 1)
         {
@@ -4181,6 +4261,21 @@ void search_position(int depth)
 
     // best move, or any legal one if the very first iteration was interrupted
     int best_move = pv_table[0][0] ? pv_table[0][0] : first_legal_move();
+
+    // in the opening something else than the best move is fine too, unless the game is decided
+    if (varied && variety && !stopped && game_ply < 2 * variety_moves && finished_depth > 1 &&
+        abs(finished_score) < mate_score)
+    {
+        // it gets less than half of the time that the search took
+        long long now = get_time_ms(), limit = now + (now - start) * 2 / 5 + 1;
+        
+        if (!timeset || limit < stoptime) stoptime = limit;
+        timeset = 1;
+        
+        int chosen_move = choose_nearly_best_move(best_move, finished_score, finished_depth);
+        if (chosen_move != best_move) printf("info string not the best move, for variety\n");
+        best_move = chosen_move;
+    }
 
     // print best move
     printf("bestmove ");
@@ -4347,6 +4442,8 @@ void parse_position(char *command)
                 break;
             }
             
+            game_ply++;
+            
             // positions before an irreversible move can't be repeated
             if (fifty == 0)
                 repetition_index = 0;
@@ -4394,6 +4491,51 @@ void reset_time_control()
     stopped = 0;
 }
 
+// key of the current position in an opening book, also writes the pieces the way the book wants them
+static U64 get_book_key(char pieces[64])
+{
+    static const char piece_letters[] = "PNBRQKpnbrqk";
+    int castling = 0, en_passant_file = -1;
+    
+    memset(pieces, 0, 64);
+    
+    for (int piece = P; piece <= k; piece++)
+        for (U64 bitboard = bitboards[piece]; bitboard; bitboard &= bitboard - 1)
+            // squares of the engine start at a8, those of the book at a1
+            pieces[get_ls1b_index(bitboard) ^ 56] = piece_letters[piece];
+    
+    if (castle & wk) castling |= book_white_king_side;
+    if (castle & wq) castling |= book_white_queen_side;
+    if (castle & bk) castling |= book_black_king_side;
+    if (castle & bq) castling |= book_black_queen_side;
+    
+    // the book knows an en passant square only with a pawn next to it that could capture
+    if (enpassant != no_sq && (pawn_attacks[side ^ 1][enpassant] & bitboards[(side == white) ? P : p]))
+        en_passant_file = enpassant % 8;
+    
+    return book_key(pieces, castling, en_passant_file, side == white);
+}
+
+// find a move for the current position in the opening book, returns 0 if there is none
+static int find_book_move()
+{
+    char pieces[64], text[6];
+    
+    if (!book_choose(get_book_key(pieces), pieces, next_random_number(), text))
+        return 0;
+    
+    int move = parse_move(text), legal = 0;
+    
+    // a book can hold nonsense
+    if (move)
+    {
+        copy_board();
+        if ((legal = make_move(move, all_moves))) take_back();
+    }
+    
+    return legal ? move : 0;
+}
+
 // find a "go" parameter, returns pointer to the text after it (NULL if it's missing)
 static char *find_go_parameter(char *command, const char *name)
 {
@@ -4436,6 +4578,24 @@ void parse_go(char *command)
 {
     // time reserved for GUI and operating system delays (ms)
     const int move_overhead = 50;
+    
+    // a game is played on the clock, everything else is analysis and needs a real search
+    // ("game" is not a part of UCI, "toto play" says so with it)
+    int playing = find_go_parameter(command, "game") ||
+        (find_go_parameter(command, (side == white) ? "wtime" : "btime") && !find_go_parameter(command, "infinite"));
+    
+    if (playing && own_book)
+    {
+        int move = find_book_move();
+        
+        if (move)
+        {
+            printf("info string book move\nbestmove ");
+            print_move(move);
+            printf("\n");
+            return;
+        }
+    }
     
     // reset time control
     reset_time_control();
@@ -4515,7 +4675,7 @@ void parse_go(char *command)
     if (depth > max_ply) depth = max_ply;
 
     // search position
-    search_position(depth);
+    search_position(depth, playing);
 }
 
 static int has_tcennue_extension(const char *path)
@@ -4608,6 +4768,32 @@ static void set_eval_file(const char *path)
         load_stockfish_eval_file(path);
 }
 
+// default book is active (it may have been found next to the engine)
+static int default_book_loaded = 0;
+
+// text after "value" of a "setoption" command, it may contain spaces (NULL if it's missing)
+static char *option_text(char *command)
+{
+    char *value = strstr(command, "value ");
+    if (value == NULL) return NULL;
+    
+    value += 6;
+    while (*value == ' ') value++;
+    
+    size_t length = strlen(value);
+    while (length && value[length - 1] == ' ') value[--length] = '\0';
+    
+    return length ? value : NULL;
+}
+
+// load an opening book, returns 0 on failure
+static int load_book(const char *path)
+{
+    int count = book_load(path);
+    if (count) printf("info string loaded opening book %s with %d moves\n", path, count);
+    return count;
+}
+
 // main UCI loop
 void uci_loop()
 {
@@ -4698,6 +4884,13 @@ void uci_loop()
             printf("info string eval %d\n", score);
         }
         
+        // print the key of the position in an opening book (not a part of UCI, for tests)
+        else if (strcmp(input, "bookkey") == 0)
+        {
+            char pieces[64];
+            printf("info string book key %016llx\n", get_book_key(pieces));
+        }
+        
         // parse UCI "quit" command
         else if (strncmp(input, "quit", 4) == 0)
             // quit from the UCI loop (terminate program)
@@ -4713,6 +4906,9 @@ void uci_loop()
             printf("option name EvalBackend type combo default tce var stockfish var tce\n");
             printf("option name EvalFile type string default nn-eba324f53044.nnue\n");
             printf("option name Depth type spin default 64 min 1 max 64\n");
+            printf("option name OwnBook type check default true\n");
+            printf("option name BookFile type string default %s\n", default_book_file);
+            printf("option name Variety type spin default 0 min 0 max 100\n");
             printf("uciok\n");
         }
         else if (!strncmp(input, "setoption name Hash value ", 26)) {			
@@ -4733,17 +4929,30 @@ void uci_loop()
                 set_eval_backend(value);
         }
         else if (strstr(input, "setoption name EvalFile") != NULL) {
-            // the path may contain spaces
-            char *value = strstr(input, "value ");
+            char *value = option_text(input);
+            if (value != NULL) set_eval_file(value);
+        }
+        else if (strstr(input, "setoption name OwnBook") != NULL) {
+            char *value = option_text(input);
+            if (value != NULL) own_book = strcmp(value, "true") == 0;
+        }
+        else if (strstr(input, "setoption name BookFile") != NULL) {
+            char *value = option_text(input);
+            
+            // GUIs often send the default value back, it's loaded already
+            if (value != NULL && !(strcmp(value, default_book_file) == 0 && default_book_loaded))
+            {
+                if (load_book(value)) default_book_loaded = 0;
+                else printf("info string failed to load opening book %s\n", value);
+            }
+        }
+        else if (strstr(input, "setoption name Variety") != NULL) {
+            char *value = option_text(input);
             if (value != NULL)
             {
-                value += 6;
-                while (*value == ' ') value++;
-                
-                size_t length = strlen(value);
-                while (length && value[length - 1] == ' ') value[--length] = '\0';
-                
-                if (length) set_eval_file(value);
+                variety = atoi(value);
+                if (variety < 0) variety = 0;
+                if (variety > 100) variety = 100;
             }
         }
         else if (strstr(input, "setoption name Depth") != NULL)
@@ -4770,9 +4979,27 @@ void uci_loop()
  ==================================
 \**********************************/
 
+// path of a file in the folder of the engine, returns 0 if the folder is unknown
+static int path_next_to_engine(char *path, size_t size, const char *engine_path, const char *name)
+{
+    const char *slash = strrchr(engine_path, '/');
+    
+    #ifdef _WIN32
+        const char *backslash = strrchr(engine_path, '\\');
+        if (slash == NULL || (backslash != NULL && backslash > slash)) slash = backslash;
+    #endif
+    
+    if (slash == NULL) return 0;
+    
+    snprintf(path, size, "%.*s%s", (int)(slash - engine_path + 1), engine_path, name);
+    return 1;
+}
+
 // init all variables
 void init_all(const char *engine_path)
 {
+    char path[4096];
+    
     // init leaper pieces attacks
     init_leapers_attacks();
     
@@ -4794,27 +5021,15 @@ void init_all(const char *engine_path)
         stockfishNnueLoaded = 1;
     
     // GUIs may start the engine from another folder, so look next to the engine too
-    else
+    else if (path_next_to_engine(path, sizeof(path), engine_path, default_eval_file) && init_nnue(path) == 0)
     {
-        const char *slash = strrchr(engine_path, '/');
-        
-        #ifdef _WIN32
-            const char *backslash = strrchr(engine_path, '\\');
-            if (slash == NULL || (backslash != NULL && backslash > slash)) slash = backslash;
-        #endif
-        
-        if (slash != NULL)
-        {
-            char path[4096];
-            snprintf(path, sizeof(path), "%.*s%s", (int)(slash - engine_path + 1), engine_path, default_eval_file);
-            
-            if (init_nnue(path) == 0)
-            {
-                stockfishNnueLoaded = 1;
-                snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
-            }
-        }
+        stockfishNnueLoaded = 1;
+        snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
     }
+    
+    // the opening book is optional
+    default_book_loaded = book_load(default_book_file) ||
+        (path_next_to_engine(path, sizeof(path), engine_path, default_book_file) && book_load(path));
     
     if (!stockfishNnueLoaded)
         printf("info string ERROR: %s not found, playing by material only\n", default_eval_file);

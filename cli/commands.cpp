@@ -387,7 +387,7 @@ int play(const std::string &program, const std::vector<std::string> &arguments)
             std::cout << paint("2", "TOTO is thinking...") << (colors() ? "\r" : "\n") << std::flush;
             SearchInfo info;
             std::string best;
-            search(engine, game, game.length(), limits, &info, &best);
+            search(engine, game, game.length(), "game " + limits, &info, &best);
             warn_about(engine);
             auto move = chess::parse_move(game.last(), best);
             if (!move) throw std::runtime_error("the engine gave no legal move");

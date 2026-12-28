@@ -107,6 +107,8 @@ class EngineTestCase(unittest.TestCase):
     def setUp(self):
         self.engine = Engine()
         self.addCleanup(self.engine.close)
+        # these tests are about the search
+        self.engine.send("setoption name OwnBook value false")
 
     def position(self, fen, moves=""):
         self.engine.send(f"position fen {fen}" + (f" moves {moves}" if moves else ""))
@@ -593,6 +595,130 @@ STOCKFISH_SCORES = [
     ("8/5pk1/6p1/3p4/3P1P2/6P1/5K2/8 b - - 0 42", -64),
     ("4k3/8/8/3K4/8/8/3Q4/8 w - - 0 1", 1878),
 ]
+
+
+class Openings(unittest.TestCase):
+    """The opening book (Polyglot format) and Variety."""
+
+    # keys from the description of the format, with the moves that lead to the position
+    KEYS = [
+        (0x463B96181691FC9C, "", "e2e4"),
+        (0x823C9B50FD114196, "e2e4", "c7c5"),
+        (0x0756B94461C50FB0, "e2e4 d7d5", "e4d5"),
+        (0x22A48B5A8E47FF78, "e2e4 d7d5 e4e5 f7f5", "e5f6"),  # can capture en passant
+        (0x00FDD303C946BDD9, "e2e4 d7d5 e4e5 f7f5 e1e2 e8f7", "g1f3"),  # no castling rights left
+        (0x3C8123EA7B067637, "a2a4 b7b5 h2h4 b5b4 c2c4", "b4c3"),
+        (0x5C3F9B829B279560, "a2a4 b7b5 h2h4 b5b4 c2c4 b4c3 a1a3", "g8f6"),
+    ]
+
+    @staticmethod
+    def code(move):
+        squares = [ord(move[at]) - ord("a") + 8 * (int(move[at + 1]) - 1) for at in (0, 2)]
+        return "nbrq".index(move[4]) + 1 << 12 | squares[0] << 6 | squares[1] if move[4:] else squares[0] << 6 | squares[1]
+
+    def engine_with_book(self, entries):
+        """entries: (key, 16 bit code of the move, weight)"""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "my book.bin"
+        path.write_bytes(b"".join(struct.pack(">QHHI", *entry, 0) for entry in entries))
+        engine = Engine()
+        self.addCleanup(engine.close)
+        engine.send(f"setoption name BookFile value {path}")
+        engine.wait_for("info string loaded opening book")
+        return engine
+
+    def play(self, engine, moves="", go="wtime 400 btime 400"):
+        engine.send("position startpos" + (" moves " + moves if moves else ""))
+        return engine.go(go)[0]
+
+    def test_positions_are_found(self):
+        engine = self.engine_with_book([(key, self.code(move), 1) for key, _, move in self.KEYS])
+        for _, moves, answer in self.KEYS:
+            engine.send("position startpos" + (" moves " + moves if moves else ""))
+            output = engine.ask("go wtime 60000 btime 60000", "bestmove")
+            self.assertEqual(output, ["info string book move", "bestmove " + answer], moves)
+
+    def test_analysis_never_uses_the_book(self):
+        engine = self.engine_with_book([(self.KEYS[0][0], self.code("a2a3"), 1)])
+        self.assertEqual(self.play(engine), "a2a3")
+        self.assertEqual(self.play(engine, go="game depth 1"), "a2a3")
+        for go in ("depth 4", "movetime 50", "nodes 2000"):
+            self.assertNotEqual(self.play(engine, go=go), "a2a3", go)
+        engine.send("position startpos", "go infinite")
+        time.sleep(0.1)
+        self.assertNotIn("a2a3", engine.ask("stop", "bestmove")[-1])
+
+    def test_book_can_be_switched_off(self):
+        engine = self.engine_with_book([(self.KEYS[0][0], self.code("a2a3"), 1)])
+        engine.send("setoption name OwnBook value false")
+        self.assertNotEqual(self.play(engine), "a2a3")
+        engine.send("setoption name OwnBook value true")
+        self.assertEqual(self.play(engine), "a2a3")
+
+    def test_weights_decide_how_often_a_move_is_played(self):
+        key = self.KEYS[0][0]
+        engine = self.engine_with_book(
+            [(key, self.code("e2e4"), 300), (key, self.code("d2d4"), 100), (key, self.code("a2a3"), 0)])
+        played = [self.play(engine) for _ in range(400)]
+        self.assertEqual(set(played), {"e2e4", "d2d4"})
+        self.assertTrue(240 < played.count("e2e4") < 360, played.count("e2e4"))
+
+    def test_castling_and_illegal_book_moves(self):
+        # the format writes castling as the king taking the rook: e1h1
+        moves = "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6"
+        engine = Engine()
+        self.addCleanup(engine.close)
+        engine.send("position startpos moves " + moves)
+        key = int(engine.ask("bookkey", "info string book key")[-1].split()[-1], 16)
+        engine = self.engine_with_book([(key, self.code("e1h1"), 1), (self.KEYS[0][0], self.code("e2e5"), 1)])
+        self.assertEqual(self.play(engine, moves), "e1g1")
+        # a move that is not legal is ignored
+        self.assertRegex(self.play(engine), "^[a-h][1-8][a-h][34]$")
+
+    def test_broken_book_is_refused(self):
+        engine = self.engine_with_book([(self.KEYS[0][0], self.code("a2a3"), 1)])
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content in (("empty.bin", b""), ("cut.bin", b"x" * 40)):
+                path = Path(folder) / name
+                path.write_bytes(content)
+                engine.send(f"setoption name BookFile value {path}")
+                engine.wait_for("info string failed to load opening book")
+            engine.send(f"setoption name BookFile value {folder}/missing.bin")
+            engine.wait_for("info string failed to load opening book")
+        self.assertEqual(self.play(engine), "a2a3")
+
+    def test_the_book_of_toto_gives_different_games(self):
+        engine = Engine()
+        self.addCleanup(engine.close)
+        for moves in ("", "e2e4", "d2d4", "g1f3", "c2c4"):
+            played = set()
+            for _ in range(60):
+                engine.send("position startpos" + (" moves " + moves if moves else ""))
+                output = engine.ask("go wtime 60000 btime 60000", "bestmove")
+                self.assertIn("info string book move", output, moves)
+                played.add(output[-1])
+            self.assertGreaterEqual(len(played), 3, moves)
+
+    def test_variety(self):
+        engine = Engine()
+        self.addCleanup(engine.close)
+        engine.send("setoption name OwnBook value false")
+
+        def moves(position, count=12, go="game depth 5"):
+            played = set()
+            for _ in range(count):
+                engine.send("ucinewgame", "position " + position)
+                played.add(engine.go(go)[0])
+            return played
+
+        self.assertEqual(len(moves("startpos")), 1)
+        engine.send("setoption name Variety value 40")
+        self.assertGreater(len(moves("startpos")), 1)
+        # analysis, later moves and positions with one good move stay as they are
+        self.assertEqual(len(moves("startpos", go="depth 5")), 1)
+        self.assertEqual(len(moves("fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 13")), 1)
+        self.assertEqual(moves("fen rnb1kbnr/pppp1ppp/8/4p3/4P2q/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3"), {"f3h4"})
 
 
 if __name__ == "__main__":
