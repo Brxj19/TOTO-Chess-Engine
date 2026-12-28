@@ -172,6 +172,7 @@ def main() -> None:
     while step < steps:
         if step // batches != epoch:
             epoch = step // batches
+            shuffle = None  # gives its memory back before the next one is made
             shuffle = random_order(len(training), args.seed + 1 + epoch, device)
         first = (step % batches) * args.batch_size
         for group in optimizer.param_groups:
