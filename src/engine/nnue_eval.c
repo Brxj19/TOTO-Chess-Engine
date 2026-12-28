@@ -1,7 +1,7 @@
 /* NNUE wrapping functions */
 
 // include headers
-#include "./nnue/nnue.h"
+#include "nnue/nnue.h"
 #include "nnue_eval.h"
 
 // init NNUE

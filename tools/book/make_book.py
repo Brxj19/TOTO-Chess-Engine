@@ -3,7 +3,7 @@
 
     pip install chess
     git clone https://github.com/lichess-org/chess-openings    (CC0, public domain)
-    python3 tools/book/make_book.py chess-openings/*.tsv --engine stockfish --scores scores.json --out toto-book.bin
+    python3 tools/book/make_book.py chess-openings/*.tsv --engine stockfish --scores scores.json --out books/toto-book.bin
 
 The more named lines go through a move, the more often it is played. The engine takes out the moves that are
 clearly worse than the best one. Scores are kept in a file, so a second run needs no engine.
@@ -111,7 +111,7 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--scores", default="scores.json", help="where the scores are kept")
     parser.add_argument("--max-loss", type=int, default=45, help="centipawns a move may be worse than the best one")
-    parser.add_argument("--out", default="toto-book.bin")
+    parser.add_argument("--out", default="books/toto-book.bin")
     options = parser.parse_args()
 
     moves = read_lines(options.lines)

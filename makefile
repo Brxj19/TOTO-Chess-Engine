@@ -24,21 +24,27 @@ else ifneq ($(ARCH),generic)
 endif
 
 OPT = -O3 -ffast-math
-CFLAGS = $(OPT) $(SIMD) -I.
-CXXFLAGS = $(OPT) $(SIMD) -I.
+CFLAGS = $(OPT) $(SIMD) -Isrc
+CXXFLAGS = $(OPT) $(SIMD) -Isrc
 LDFLAGS = -lm
 
-SRC = toto.c nnue_eval.c nnue/nnue.cpp nnue/misc.cpp tce_nnue/tce_nnue.c tce_nnue/tce_nnue_loader.c tce_nnue/tce_nnue_network.c tce_nnue/tce_nnue_accumulator.c tce_nnue/tce_nnue_features.c book/book.c
-OBJ = $(SRC:.c=.o)
-OBJ := $(OBJ:.cpp=.o)
+# compiled files go here, the two programs stay in the main folder
+BUILD = build
 
+ENGINE_SRC = $(wildcard src/engine/*.c src/nnue/*.cpp src/tce_nnue/*.c src/book/*.c)
+CLI_SRC = $(wildcard src/cli/*.cpp)
+OBJ = $(patsubst src/%,$(BUILD)/%.o,$(ENGINE_SRC))
+CLI_OBJ = $(patsubst src/%,$(BUILD)/%.o,$(CLI_SRC))
+
+# "tce", the engine that chess apps talk to
 TARGET = tce
 
 # "toto", the program for people: play and analyse in the terminal
 CLI = toto
-CLI_OBJ = cli/main.o cli/commands.o cli/chess.o cli/engine.o
-TCENNUE_CHECKER = tools/nnue_train/check_tcennue_loader
-TCENNUE_INFER_CHECKER = tools/nnue_train/check_tcennue_inference
+
+TCENNUE_SRC = $(wildcard src/tce_nnue/*.c)
+TCENNUE_CHECKER = $(BUILD)/check_tcennue_loader
+TCENNUE_INFER_CHECKER = $(BUILD)/check_tcennue_inference
 FILE ?= data/nnue_runs/baseline/tce_baseline.tcennue
 VECTORS ?= tools/nnue_train/test_vectors/inference_sample.json
 
@@ -57,17 +63,45 @@ $(CLI): $(CLI_OBJ)
 
 $(CLI_OBJ): CXXFLAGS += -std=c++17 -Wall -Wextra
 
-# -MMD tracks headers; .build-flags rebuilds everything when ARCH or OPT changes
-%.o: %.c .build-flags
+# -MMD tracks headers; build/flags rebuilds everything when ARCH or OPT changes
+$(BUILD)/%.c.o: src/%.c $(BUILD)/flags
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-%.o: %.cpp .build-flags
+$(BUILD)/%.cpp.o: src/%.cpp $(BUILD)/flags
+	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
 
-.build-flags: FORCE
+$(BUILD)/flags: FORCE
+	@mkdir -p $(@D)
 	@echo '$(CC) $(CXX) $(CFLAGS)' | cmp -s - $@ || echo '$(CC) $(CXX) $(CFLAGS)' > $@
 
 -include $(OBJ:.o=.d) $(CLI_OBJ:.o=.d)
+
+help:
+	@echo "TOTO chess engine"
+	@echo ""
+	@echo "  make                 build both programs: ./tce (for chess apps) and ./toto (for you)"
+	@echo "  make tce             build only the engine"
+	@echo "  make toto            build only the terminal program"
+	@echo "  make test            build and run all tests (needs Python 3)"
+	@echo "  make test-sanitize   the same tests with memory checks (slower)"
+	@echo "  make clean           remove everything that make built"
+	@echo "  make help            show this list"
+	@echo ""
+	@echo "Processor (add it to make, for example: make ARCH=avx2):"
+	@echo "  ARCH=native          this computer (default)"
+	@echo "  ARCH=avx2            any x86-64 processor with AVX2 (since about 2013)"
+	@echo "  ARCH=neon            64 bit ARM, Apple Silicon included"
+	@echo "  ARCH=generic         any processor, but several times slower"
+	@echo ""
+	@echo "For TOTO's own network:"
+	@echo "  make check-tcennue FILE=my.tcennue"
+	@echo "                       check that a network file is complete"
+	@echo "  make check-tcennue-infer FILE=my.tcennue VECTORS=samples.json"
+	@echo "                       compare its scores with those of the training program"
+	@echo ""
+	@echo "After the build, try: ./toto play"
 
 # run automated tests
 test: $(TARGET) $(CLI)
@@ -79,19 +113,27 @@ test: $(TARGET) $(CLI)
 test-sanitize:
 	$(MAKE) test OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
 
+# compiled files were next to the sources before the move to src/, remove those too
+OLD_BUILD = $(foreach folder,. nnue tce_nnue book cli,$(folder)/*.o $(folder)/*.d) .build-flags \
+	tools/nnue_train/check_tcennue_loader tools/nnue_train/check_tcennue_inference
+
 clean:
-	rm -f $(OBJ) $(OBJ:.o=.d) $(CLI_OBJ) $(CLI_OBJ:.o=.d) .build-flags $(TARGET) $(CLI) $(TCENNUE_CHECKER) $(TCENNUE_INFER_CHECKER)
+	rm -rf $(BUILD)
+	rm -f $(TARGET) $(CLI) $(OLD_BUILD)
+	@rmdir nnue tce_nnue book cli 2>/dev/null || true
 
 check-tcennue: $(TCENNUE_CHECKER)
 	./$(TCENNUE_CHECKER) $(FILE)
 
-$(TCENNUE_CHECKER): tools/nnue_train/check_tcennue_loader.c tce_nnue/tce_nnue.c tce_nnue/tce_nnue_loader.c
-	$(CC) $(CFLAGS) -o $@ $^
+$(TCENNUE_CHECKER): tools/nnue_train/check_tcennue_loader.c $(TCENNUE_SRC)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 check-tcennue-infer: $(TCENNUE_INFER_CHECKER)
 	./$(TCENNUE_INFER_CHECKER) $(FILE) $(VECTORS)
 
-$(TCENNUE_INFER_CHECKER): tools/nnue_train/check_tcennue_inference.c tce_nnue/tce_nnue.c tce_nnue/tce_nnue_loader.c tce_nnue/tce_nnue_network.c tce_nnue/tce_nnue_accumulator.c tce_nnue/tce_nnue_features.c
+$(TCENNUE_INFER_CHECKER): tools/nnue_train/check_tcennue_inference.c $(TCENNUE_SRC)
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-.PHONY: all test test-sanitize clean check-tcennue check-tcennue-infer FORCE
+.PHONY: all help test test-sanitize clean check-tcennue check-tcennue-infer FORCE
