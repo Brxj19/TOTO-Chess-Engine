@@ -155,8 +155,9 @@ class PackedPositions(unittest.TestCase):
 
         positions = self.pack()
         many = packed_positions.PackedPositions(
-            np.repeat(positions.boards, 200, axis=0), np.repeat(positions.scores, 200),
-            np.repeat(positions.black_to_move, 200))
+            np.repeat(positions.boards, 400, axis=0), np.repeat(positions.scores, 400),
+            np.repeat(positions.black_to_move, 400))
+        many.scores[::2] = 0  # draws
         packed_positions.check_scores(many)
         many.scores[many.black_to_move == 1] *= -1
         with self.assertRaises(ValueError):

@@ -52,6 +52,24 @@ class PackedPositions:
             np.concatenate([part.black_to_move for part in parts]),
         )
 
+    @classmethod
+    def load_all(cls, paths: list[Path]) -> "PackedPositions":
+        """Reads many files without ever holding the positions twice, for computers with little memory."""
+        sizes = []
+        for path in paths:
+            with np.load(path) as data:
+                sizes.append(len(data["scores"]))
+        total = sum(sizes)
+        joined = cls(np.empty((total, 32), np.uint8), np.empty(total, np.int16), np.empty(total, np.uint8))
+        end = 0
+        for path, size in zip(paths, sizes):
+            part = cls.load(path)
+            rows = slice(end, end + size)
+            joined.boards[rows], joined.scores[rows] = part.boards, part.scores
+            joined.black_to_move[rows] = part.black_to_move
+            end += size
+        return joined
+
 
 def load_library() -> ctypes.CDLL:
     with tempfile.TemporaryDirectory() as folder:
@@ -116,10 +134,13 @@ def check_scores(positions: PackedPositions) -> None:
         ahead = (part.black_to_move == black) & (np.abs(material) >= 5)
         if ahead.sum() < 100:
             continue
-        agreement = np.mean(np.sign(part.scores[ahead]) == np.sign(material[ahead]))
-        if agreement < 0.7:
+        # Even scores say nothing: many positions with a rook more are draws
+        signs = np.sign(part.scores[ahead]) * np.sign(material[ahead])
+        fitting, opposite = np.mean(signs > 0), np.mean(signs < 0)
+        if fitting < 1.5 * opposite:
             side = "Black" if black else "White"
-            raise ValueError(f"scores with {side} to move do not fit the pieces on the board ({agreement:.0%})")
+            raise ValueError(f"scores with {side} to move do not fit the pieces on the board "
+                             f"({fitting:.0%} fit, {opposite:.0%} are opposite)")
 
 
 def pack_file(library: ctypes.CDLL, path: Path, min_depth: int, max_score: int) -> PackedPositions:

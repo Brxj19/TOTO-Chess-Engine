@@ -100,7 +100,7 @@ def save(path: Path, content: dict[str, object]) -> None:
 
 
 def load_positions(args: argparse.Namespace) -> PackedPositions:
-    packed = PackedPositions.join([PackedPositions.load(path) for path in sorted(args.data)])
+    packed = PackedPositions.load_all(sorted(args.data))
     if args.max_positions and len(packed) > args.max_positions:
         end = args.max_positions
         packed = PackedPositions(packed.boards[:end], packed.scores[:end], packed.black_to_move[:end])
@@ -115,8 +115,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     resume_path = args.output_dir / "resume.pt"
 
-    packed = load_positions(args)
-    positions = Positions(packed, device)
+    positions = Positions(load_positions(args), device)
     # The same split and order after an interruption
     order = torch.randperm(len(positions), generator=torch.Generator().manual_seed(args.seed))
     validation = order[:args.validation].to(device)
