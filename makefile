@@ -28,7 +28,7 @@ CFLAGS = $(OPT) $(SIMD) -I.
 CXXFLAGS = $(OPT) $(SIMD) -I.
 LDFLAGS = -lm
 
-SRC = toto.c nnue_eval.c nnue/nnue.cpp nnue/misc.cpp tce_nnue/tce_nnue.c tce_nnue/tce_nnue_loader.c tce_nnue/tce_nnue_network.c tce_nnue/tce_nnue_accumulator.c tce_nnue/tce_nnue_features.c
+SRC = toto.c nnue_eval.c nnue/nnue.cpp nnue/misc.cpp tce_nnue/tce_nnue.c tce_nnue/tce_nnue_loader.c tce_nnue/tce_nnue_network.c tce_nnue/tce_nnue_accumulator.c tce_nnue/tce_nnue_features.c book/book.c
 OBJ = $(SRC:.c=.o)
 OBJ := $(OBJ:.cpp=.o)
 
