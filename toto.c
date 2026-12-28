@@ -266,6 +266,10 @@ int fifty;
 int own_book = 1;
 int variety = 0;
 
+// how many of the best moves the search reports (UCI option MultiPV)
+#define max_multi_pv 20
+int multi_pv = 1;
+
 // half moves of both sides since the start of the game
 int game_ply = 0;
 
@@ -3653,6 +3657,18 @@ static inline int has_non_pawn_material()
                                                     (bitboards[p] | bitboards[k]))) != 0;
 }
 
+// root moves that belong to a better line already, the search for the next line leaves them out
+static int root_excluded[max_multi_pv];
+static int root_excluded_count = 0;
+
+static int is_excluded_at_root(int move)
+{
+    for (int count = 0; count < root_excluded_count; count++)
+        if (root_excluded[count] == move) return 1;
+    
+    return 0;
+}
+
 // negamax alpha beta search
 static inline int negamax(int alpha, int beta, int depth)
 {
@@ -3849,6 +3865,10 @@ static inline int negamax(int alpha, int beta, int depth)
     // loop over moves within a movelist
     for (int count = 0; count < move_list->count; count++)
     {
+        // this move is the start of another line
+        if (ply == 0 && root_excluded_count && is_excluded_at_root(move_list->moves[count]))
+            continue;
+        
         // nodes searched before this move
         U64 nodes_before = nodes;
         
@@ -3977,7 +3997,9 @@ static inline int negamax(int alpha, int beta, int depth)
             if (score >= beta)
             {
                 // store hash entry with the score equal to beta
-                write_hash_entry(beta, best_move, depth, hash_flag_beta);
+                // (without some of its moves the root is another position)
+                if (ply || root_excluded_count == 0)
+                    write_hash_entry(beta, best_move, depth, hash_flag_beta);
             
                 // on quiet moves
                 if (get_move_capture(move_list->moves[count]) == 0)
@@ -4019,7 +4041,8 @@ static inline int negamax(int alpha, int beta, int depth)
     }
     
     // store hash entry with the score equal to alpha
-    write_hash_entry(alpha, best_move, depth, hash_flag);
+    if (ply || root_excluded_count == 0)
+        write_hash_entry(alpha, best_move, depth, hash_flag);
     
     // node (position) fails low
     return alpha;
@@ -4119,6 +4142,55 @@ static int choose_nearly_best_move(int best_move, int best_score, int depth)
     return best_move;
 }
 
+// one of the best moves with its score, window for the next iteration and PV
+typedef struct {
+    int score;
+    int alpha;
+    int beta;
+    int length;
+    int moves[max_ply + 1];
+} pv_line;
+
+static void save_line(pv_line *line, int score)
+{
+    line->score = score;
+    line->alpha = score - 50;
+    line->beta = score + 50;
+    line->length = pv_length[0];
+    memcpy(line->moves, pv_table[0], sizeof(line->moves));
+}
+
+static void restore_line(const pv_line *line)
+{
+    pv_length[0] = line->length;
+    memcpy(pv_table[0], line->moves, sizeof(line->moves));
+}
+
+// UCI info about a line, the number of the line is left out when there's only one
+static void print_line(const pv_line *line, int number, int depth, long long time)
+{
+    int score = line->score;
+    
+    if (score > -mate_value && score < -mate_score)
+        printf("info score mate %d ", -(score + mate_value) / 2);
+    else if (score > mate_score && score < mate_value)
+        printf("info score mate %d ", (mate_value - score) / 2 + 1);
+    else
+        printf("info score cp %d ", score);
+    
+    printf("depth %d ", depth);
+    if (number) printf("multipv %d ", number);
+    printf("nodes %llu time %lld pv ", nodes, time);
+    
+    for (int count = 0; count < line->length; count++)
+    {
+        print_move(line->moves[count]);
+        printf(" ");
+    }
+    
+    printf("\n");
+}
+
 // search position for the best move, "varied" allows a move that is nearly as good
 void search_position(int depth, int varied)
 {
@@ -4144,9 +4216,22 @@ void search_position(int depth, int varied)
     memset(pv_table, 0, sizeof(pv_table));
     memset(pv_length, 0, sizeof(pv_length));
     
+    // the best moves, each with its own line
+    static pv_line lines[max_multi_pv];
+    int legal_moves = count_legal_moves();
+    int lines_count = (multi_pv < legal_moves) ? multi_pv : legal_moves;
+    if (lines_count < 1) lines_count = 1;
+    
     // define initial alpha beta bounds
-    int alpha = -infinity;
-    int beta = infinity;
+    for (int line = 0; line < lines_count; line++)
+    {
+        lines[line].length = 0;
+        lines[line].moves[0] = 0;
+        lines[line].alpha = -infinity;
+        lines[line].beta = infinity;
+    }
+    
+    root_excluded_count = 0;
     
     // what the time management remembers of the iterations before
     int last_best_move = 0;
@@ -4156,7 +4241,7 @@ void search_position(int depth, int varied)
     int finished_score = 0;
     
     // a forced move needs no thinking
-    if (softtime && count_legal_moves() == 1)
+    if (softtime && legal_moves == 1)
         depth = 1;
  
     // iterative deepening
@@ -4177,61 +4262,78 @@ void search_position(int depth, int varied)
         
         // nodes spent before this iteration
         U64 nodes_before = nodes;
+        double best_move_share = 0;
         root_best_nodes = 0;
         
-        while (1)
+        for (int line = 0; line < lines_count; line++)
         {
-            // enable follow PV flag
-            follow_pv = 1;
+            int alpha = lines[line].alpha;
+            int beta = lines[line].beta;
             
-            // find best move within a given position
-            score = negamax(alpha, beta, current_depth);
+            // each line starts from its own PV
+            if (lines_count > 1 && lines[line].length)
+                restore_line(&lines[line]);
             
-            // search was interrupted, or the score is within the window
-            if (stopped || (score > alpha && score < beta))
+            while (1)
+            {
+                // enable follow PV flag
+                follow_pv = 1;
+                
+                // find best move within a given position
+                score = negamax(alpha, beta, current_depth);
+                
+                // search was interrupted, or the score is within the window
+                if (stopped || (score > alpha && score < beta))
+                    break;
+                
+                // full window can't be widened any further
+                if (alpha == -infinity && beta == infinity)
+                    break;
+                
+                // we fell outside the window, so try again with a full-width window (and the same depth)
+                alpha = -infinity;
+                beta = infinity;
+            }
+            
+            // score of an unfinished iteration means nothing
+            if (stopped)
+            {
+                // but the best line of this iteration is finished
+                if (line > 0) restore_line(&lines[0]);
                 break;
+            }
             
-            // full window can't be widened any further
-            if (alpha == -infinity && beta == infinity)
-                break;
+            save_line(&lines[line], score);
             
-            // we fell outside the window, so try again with a full-width window (and the same depth)
-            alpha = -infinity;
-            beta = infinity;
+            if (line == 0)
+                best_move_share = (double)root_best_nodes / (nodes - nodes_before + 1);
+            
+            // the next lines have to begin with another move
+            root_excluded[root_excluded_count++] = pv_table[0][0];
         }
         
-        // score of an unfinished iteration means nothing
+        root_excluded_count = 0;
+        
         if (stopped)
             break;
         
-        // set up the window for the next iteration
-        alpha = score - 50;
-        beta = score + 50;
-        
-        // if PV is available
-        if (pv_length[0])
-        {
-            // print search info
-            if (score > -mate_value && score < -mate_score)
-                printf("info score mate %d depth %d nodes %llu time %lld pv ", -(score + mate_value) / 2, current_depth, nodes, get_time_ms() - start);
-            
-            else if (score > mate_score && score < mate_value)
-                printf("info score mate %d depth %d nodes %llu time %lld pv ", (mate_value - score) / 2 + 1, current_depth, nodes, get_time_ms() - start);   
-            
-            else
-                printf("info score cp %d depth %d nodes %llu time %lld pv ", score, current_depth, nodes, get_time_ms() - start);
-            
-            // loop over the moves within a PV line
-            for (int count = 0; count < pv_length[0]; count++)
+        // a later line can turn out to be better (insertion sort, equal ones keep their order)
+        for (int count = 1; count < lines_count; count++)
+            for (int line = count; line > 0 && lines[line].score > lines[line - 1].score; line--)
             {
-                // print PV move
-                print_move(pv_table[0][count]);
-                printf(" ");
+                pv_line better = lines[line];
+                lines[line] = lines[line - 1];
+                lines[line - 1] = better;
             }
-            
-            // print new line
-            printf("\n");
-        }
+        
+        if (lines_count > 1)
+            restore_line(&lines[0]);
+        
+        score = lines[0].score;
+        
+        for (int line = 0; line < lines_count; line++)
+            if (lines[line].length)
+                print_line(&lines[line], (lines_count > 1) ? line + 1 : 0, current_depth, get_time_ms() - start);
         
         finished_depth = current_depth;
         finished_score = score;
@@ -4241,7 +4343,6 @@ void search_position(int depth, int varied)
         {
             stable_iterations = (pv_table[0][0] == last_best_move) ? stable_iterations + 1 : 0;
             
-            double best_move_share = (double)root_best_nodes / (nodes - nodes_before + 1);
             double factor = get_time_factor(stable_iterations, last_score - score, best_move_share);
             
             if (get_time_ms() - starttime >= softtime * factor)
@@ -4909,6 +5010,7 @@ void uci_loop()
             printf("option name OwnBook type check default true\n");
             printf("option name BookFile type string default %s\n", default_book_file);
             printf("option name Variety type spin default 0 min 0 max 100\n");
+            printf("option name MultiPV type spin default 1 min 1 max %d\n", max_multi_pv);
             printf("uciok\n");
         }
         else if (!strncmp(input, "setoption name Hash value ", 26)) {			
@@ -4953,6 +5055,15 @@ void uci_loop()
                 variety = atoi(value);
                 if (variety < 0) variety = 0;
                 if (variety > 100) variety = 100;
+            }
+        }
+        else if (strstr(input, "setoption name MultiPV") != NULL) {
+            char *value = option_text(input);
+            if (value != NULL)
+            {
+                multi_pv = atoi(value);
+                if (multi_pv < 1) multi_pv = 1;
+                if (multi_pv > max_multi_pv) multi_pv = max_multi_pv;
             }
         }
         else if (strstr(input, "setoption name Depth") != NULL)

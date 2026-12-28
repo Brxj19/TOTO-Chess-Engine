@@ -227,6 +227,55 @@ class Search(EngineTestCase):
         self.engine.sync()
 
 
+class SeveralLines(EngineTestCase):
+    def lines(self, fen, count, limit="depth 7"):
+        """The lines of the last finished iteration: (number, score, moves)."""
+        self.engine.send("ucinewgame", f"setoption name MultiPV value {count}")
+        self.position(fen)
+        output = self.engine.ask(f"go {limit}", "bestmove")
+        found = {}
+        for line in output:
+            words = line.split()
+            if line.startswith("info score") and "pv" in words:
+                number = int(words[words.index("multipv") + 1]) if "multipv" in words else 0
+                score = int(words[3]) + (0 if words[2] == "cp" else 100000 if int(words[3]) > 0 else -100000)
+                found[number] = (score, words[words.index("pv") + 1:])
+        return found, output[-1].split()[1]
+
+    def test_lines_are_different_and_sorted(self):
+        for fen in ("r1bqkbnr/pppp1ppp/8/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+                    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"):
+            lines, best = self.lines(fen, 4)
+            self.assertEqual(sorted(lines), [1, 2, 3, 4])
+            self.assertEqual(lines[1][1][0], best)
+            self.assertEqual(len({moves[0] for _, moves in lines.values()}), 4)
+            scores = [lines[number][0] for number in (1, 2, 3, 4)]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_the_only_good_move_stands_out(self):
+        lines, best = self.lines("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", 2)
+        self.assertEqual(best, "h5f7")
+        self.assertGreater(lines[1][0], 90000)
+        self.assertLess(lines[2][0], 0)
+
+    def test_no_more_lines_than_moves(self):
+        # the king has two squares
+        lines, _ = self.lines("7k/8/8/8/8/8/8/K6r w - - 0 1", 5)
+        self.assertEqual(sorted(lines), [1, 2])
+        self.assertEqual(self.lines("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3), ({}, "(none)"))
+
+    def test_one_line_is_the_default(self):
+        fen = "r1bqkbnr/pppp1ppp/8/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+        lines, _ = self.lines(fen, 1)
+        self.assertEqual(list(lines), [0])
+
+    def test_a_stopped_search_gives_the_best_line(self):
+        # the best move has to be right wherever the search is cut off
+        for nodes in range(20000, 320000, 20000):
+            _, best = self.lines("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", 5, f"nodes {nodes}")
+            self.assertEqual(best, "a1a8", nodes)
+
+
 class Exchanges(EngineTestCase):
     # material won by the capture: P 100, N 320, B 330, R 500, Q 900
     CAPTURES = [
