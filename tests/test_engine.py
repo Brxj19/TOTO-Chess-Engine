@@ -198,6 +198,16 @@ class Search(EngineTestCase):
                 self.position(fen)
                 self.assertIn(score, self.engine.go("depth 6")[1][-1])
 
+    def test_escapes_from_check_are_searched_at_the_end_of_a_line(self):
+        # a search that answers these checks only with captures finds these mates only at depth 5 and 4
+        for fen, depth, mate in (
+            ("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 1, "mate 3 "),
+            ("r1bq2r1/b4pk1/p1pp1p2/1p2pP2/1P2P1PB/3P4/1PPQ2P1/R3K2R w KQ - 0 1", 2, "mate 2 "),
+        ):
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertIn(mate, self.engine.go(f"depth {depth}")[1][-1])
+
     def test_no_legal_moves(self):
         for fen in ("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1", "k7/8/1Q6/8/8/8/8/7K b - - 0 1"):
             with self.subTest(fen=fen):

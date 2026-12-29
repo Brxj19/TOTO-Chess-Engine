@@ -3482,6 +3482,12 @@ static inline int is_repetition()
     return 0;
 }
 
+// is the king of the side to move attacked
+static inline int is_king_in_check()
+{
+    return is_square_attacked(get_ls1b_index(bitboards[(side == white) ? K : k]), side ^ 1);
+}
+
 // quiescence search
 static inline int quiescence(int alpha, int beta)
 {
@@ -3498,8 +3504,14 @@ static inline int quiescence(int alpha, int beta)
         // evaluate position
         return evaluate();
 
-    // evaluate position
-    int evaluation = evaluate();
+    // is king in check
+    int in_check = is_king_in_check();
+    
+    // legal moves counter
+    int legal_moves = 0;
+    
+    // evaluate position (in check the side to move can't just leave it as it is)
+    int evaluation = in_check ? -infinity : evaluate();
     
     // fail-hard beta cutoff
     if (evaluation >= beta)
@@ -3521,14 +3533,14 @@ static inline int quiescence(int alpha, int beta)
     // generate moves
     generate_moves(move_list);
     
-    // keep only captures that don't lose material
-    int captures = 0;
+    // keep only captures that don't lose material, in check every move may be the only escape
+    int moves_kept = 0;
     
     for (int count = 0; count < move_list->count; count++)
-        if (get_move_capture(move_list->moves[count]) && !is_losing_capture(move_list->moves[count]))
-            move_list->moves[captures++] = move_list->moves[count];
+        if (in_check || (get_move_capture(move_list->moves[count]) && !is_losing_capture(move_list->moves[count])))
+            move_list->moves[moves_kept++] = move_list->moves[count];
     
-    move_list->count = captures;
+    move_list->count = moves_kept;
     
     // sort moves
     sort_moves(move_list, 0);
@@ -3548,7 +3560,7 @@ static inline int quiescence(int alpha, int beta)
 
         
         // make sure to make only legal moves
-        if (make_move(move_list->moves[count], only_captures) == 0)
+        if (make_move(move_list->moves[count], in_check ? all_moves : only_captures) == 0)
         {
             // decrement ply
             ply--;
@@ -3560,6 +3572,9 @@ static inline int quiescence(int alpha, int beta)
             continue;
         }
 
+        // increment legal moves
+        legal_moves++;
+        
         // score current move
         int score = -quiescence(-beta, -alpha);
         
@@ -3589,6 +3604,11 @@ static inline int quiescence(int alpha, int beta)
             }
         }
     }
+    
+    // king is in check and there's no escape
+    if (in_check && legal_moves == 0 && -mate_value + ply > alpha)
+        // return mating score (assuming closest distance to mating position)
+        return -mate_value + ply;
     
     // node (position) fails low
     return alpha;
@@ -3747,23 +3767,21 @@ static inline int negamax(int alpha, int beta, int depth)
         // "listen" to the GUI/user input
 		communicate();
 
-    // recursion escapre condition
-    if (depth == 0)
-        // run quiescence search
-        return quiescence(alpha, beta);
-    
     // we are too deep, hence there's an overflow of arrays relying on max ply constant
     if (ply > max_ply - 1)
         // evaluate position
         return evaluate();
     
+    // is king in check
+    int in_check = is_king_in_check();
+    
+    // recursion escape condition (a check is answered first)
+    if (depth == 0 && !in_check)
+        // run quiescence search
+        return quiescence(alpha, beta);
+    
     // increment nodes count
     nodes++;
-    
-    // is king in check
-    int in_check = is_square_attacked((side == white) ? get_ls1b_index(bitboards[K]) : 
-                                                        get_ls1b_index(bitboards[k]),
-                                                        side ^ 1);
     
     // increase search depth if the king has been exposed into a check
     if (in_check) depth++;
