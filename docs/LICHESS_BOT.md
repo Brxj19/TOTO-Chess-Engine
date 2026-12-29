@@ -54,4 +54,4 @@ To play against TOTO, open its page on Lichess with your own account and choose 
 - endings with 7 pieces or fewer from [Lichess's endgame tables](https://lichess.org/blog/W3WeMyQAACQAdfAL/7-piece-syzygy-tablebases-are-complete).
   They know the right result, so TOTO also accepts a draw there. These last moves are then not its own. To let TOTO play them alone, set `online_egtb` to `enabled: false`.
 
-Its games are saved in `data/lichess-games`, and Tempo can import them. Bots can't play in Lichess tournaments and are not in its leaderboards.
+Its games are saved in `data/lichess-games`, in a folder for each version of TOTO, and Tempo can import them. `starts.txt` beside them says when the bot was started with which version, commit and number of threads. [CHANGELOG.md](../CHANGELOG.md) says what each version changed. Bots can't play in Lichess tournaments and are not in its leaderboards.

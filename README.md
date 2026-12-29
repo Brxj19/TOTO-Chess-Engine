@@ -161,6 +161,8 @@ make test            # needs Python 3
 make test-sanitize   # the same tests with memory checks
 ```
 
+[CHANGELOG.md](CHANGELOG.md) lists the versions of TOTO, what each one changed and how much stronger it got. `./tce --version` shows yours.
+
 [docs/BUG_AUDIT.md](docs/BUG_AUDIT.md) lists the bugs the tests protect from.
 
 ## Contributing

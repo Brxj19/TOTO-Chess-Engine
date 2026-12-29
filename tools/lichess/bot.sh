@@ -43,11 +43,18 @@ find_python() {
     fail "Python 3.11 or newer is needed. On a Mac: brew install python"
 }
 
+# "TOTO 1.0.0 (b5b3ce6)", or nothing from a TOTO that was built before it had versions
+engine_version() {
+    "$TOTO/tce" --version 2>/dev/null </dev/null | sed -n '/^TOTO [0-9]/p' || true
+}
+
 write_config() {
     # "|" and "&" have a meaning in sed
-    local folder
+    local folder version
+    version="$(engine_version | cut -d ' ' -f 2)"
+    [ -n "$version" ] || fail "Run this first: make"
     folder="$(printf '%s' "$TOTO" | sed 's/[&|\\]/\\&/g')"
-    sed -e "s|{TOTO}|$folder|g" -e "s|{FIND_OPPONENTS}|$1|g" -e "s|{THREADS}|${2:-3}|g" "$HERE/config.yml" > "$CONFIG"
+    sed -e "s|{TOTO}|$folder|g" -e "s|{VERSION}|$version|g" -e "s|{FIND_OPPONENTS}|$1|g" -e "s|{THREADS}|${2:-3}|g" "$HERE/config.yml" > "$CONFIG"
 }
 
 setup() {
@@ -124,6 +131,8 @@ case "${1:-}" in
         # TOTO itself never uses more than the computer has
         [[ "$threads" =~ ^[1-9][0-9]?$ ]] && [ "$threads" -le 64 ] || fail "The number of threads has to be from 1 to 64, not \"$threads\"."
         write_config "$find_opponents" "$threads"
+        mkdir -p "$TOTO/data/lichess-games"
+        echo "$(date '+%Y-%m-%d %H:%M:%S %z')  $(engine_version), threads: $threads" | tee -a "$TOTO/data/lichess-games/starts.txt"
         run
         ;;
     *) usage; [ "${1:-help}" = "help" ] || exit 1 ;;

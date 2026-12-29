@@ -38,9 +38,7 @@
 #include "nnue_eval.h"
 #include "tce_nnue/tce_nnue.h"
 #include "book/book.h"
-
-// define version
-#define version " -1.0 + SF NNUE"
+#include "version.h"
 
 // define bitboard data type
 #define U64 unsigned long long
@@ -5331,7 +5329,7 @@ void uci_loop()
         else if (strncmp(input, "uci", 3) == 0)
         {
             // print engine info
-            printf("id name TCE %s\n", version);
+            printf("id name TOTO %s\n", TOTO_VERSION);
             printf("id author Brxj19\n");
             printf("option name Hash type spin default 64 min 4 max %d\n", max_hash);
             printf("option name Threads type spin default 1 min 1 max %d\n", max_threads);
@@ -5494,6 +5492,12 @@ void init_all(const char *engine_path)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0)
+    {
+        printf("TOTO %s (%s)\n", TOTO_VERSION, TOTO_COMMIT);
+        return 0;
+    }
+    
     // init all
     init_all(argc > 0 ? argv[0] : "");
     

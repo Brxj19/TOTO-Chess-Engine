@@ -75,6 +75,17 @@ class Rules(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
+    def test_version(self):
+        # the same number everywhere, and the change list knows it
+        number = re.search(r'TOTO_VERSION "([\d.]+)"', (ROOT / "src/version.h").read_text())[1]
+        text = run("version")
+        self.assertRegex(text, rf"^TOTO {re.escape(number)} \(.+\)$")
+        engine = ROOT / "tce"
+        self.assertEqual(subprocess.check_output([engine, "--version"], text=True, timeout=10).strip(), text.strip())
+        uci = subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=20).stdout
+        self.assertIn(f"id name TOTO {number}\n", uci)
+        self.assertIn(f"\n## {number} (", (ROOT / "CHANGELOG.md").read_text())
+
     def test_help_and_mistakes(self):
         self.assertIn("toto play", run("help"))
         self.assertIn("toto play", run("play", "--help"))
