@@ -10,7 +10,21 @@ The bot keeps its Lichess games in a folder for each version, for example `data/
 `data/lichess-games/starts.txt` says when it was started with which version, commit and number of threads.
 
 "Elo" is the gain over the version before in a match of the two, with the range that is 95% likely. The matches were
-very fast (0.1 seconds a move, or 4 to 8 seconds a game), so gains at longer times can differ.
+very fast (0.05 to 0.1 seconds a move, or 3 to 8 seconds a game), so gains at longer times can differ.
+
+## 1.2.0 (2026-12-29)
+
+Elo: +51 (28 to 73), 400 games at 3 seconds and 0.03 a move: 117 wins, 224 draws, 59 losses.
+With 8 seconds and 0.08 a move: +30 (0 to 60), 200 games: 47 wins, 123 draws, 30 losses.
+
+A more modern search:
+
+- Looks one move further when only one move is good (singular extensions).
+- Gives up earlier on moves that lose material and on positions that are clearly decided.
+- Looks at more moves when the position is getting better, and at fewer when it is getting worse.
+- Remembers which moves were good from one move of the game to the next.
+
+Tried and left out, no gain: correction history, and even less depth for late moves.
 
 ## 1.1.0 (2026-12-29)
 

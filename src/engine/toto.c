@@ -3336,6 +3336,12 @@ static int exchange_score(int move)
     return gain[0];
 }
 
+// value of the captured piece in the units of the evaluation, where a pawn counts about 240
+static inline int get_captured_value(int move)
+{
+    return exchange_values[get_captured_piece(move)] * 5 / 2;
+}
+
 // capture loses material
 static inline int is_losing_capture(int move)
 {
@@ -3543,6 +3549,11 @@ static inline int quiescence(int alpha, int beta)
     // loop over moves within a movelist
     for (int count = 0; count < move_list->count; count++)
     {
+        // even with the captured piece for free the position would not be good enough
+        if (!in_check && !get_move_promoted(move_list->moves[count]) &&
+            evaluation + 250 + get_captured_value(move_list->moves[count]) <= alpha)
+            continue;
+        
         // preserve board state
         copy_board();
         
@@ -3631,7 +3642,7 @@ void init_late_move_reductions()
 }
 
 // get reduction for a late quiet move (at least 1 ply)
-static inline int get_late_move_reduction(int depth, int count, int pv_node, int is_killer, int history)
+static inline int get_late_move_reduction(int depth, int count, int pv_node, int is_killer, int history, int improving)
 {
     // check extensions may exceed the table
     int reduction = late_move_reductions[(depth > max_ply) ? max_ply : depth][(count > 63) ? 63 : count];
@@ -3643,6 +3654,9 @@ static inline int get_late_move_reduction(int depth, int count, int pv_node, int
     // up to 2 plies less for moves that did well elsewhere in this search, up to 2 more for bad ones
     reduction -= history / (max_history / 2);
     
+    // a position that got worse needs a good move, late ones rarely are
+    if (!improving) reduction++;
+    
     // leave at least one ply before quiescence search
     if (reduction > depth - 2) reduction = depth - 2;
     
@@ -3651,11 +3665,27 @@ static inline int get_late_move_reduction(int depth, int count, int pv_node, int
 
 /* A quiet move that is hardly worth a search near the leaves: enough better sorted moves
    failed already, or the position is so bad that a quiet move won't save it */
-static inline int is_hopeless_quiet_move(int move, int depth, int moves_searched, int static_eval, int alpha)
+static inline int is_hopeless_quiet_move(int move, int depth, int moves_searched, int static_eval, int alpha, int improving)
 {
     if (get_move_capture(move) || get_move_promoted(move)) return 0;
     
-    return moves_searched >= 3 + depth * depth || static_eval + 100 + 90 * depth <= alpha;
+    int enough_moves = (3 + depth * depth) / (improving ? 1 : 2);
+    
+    return moves_searched >= enough_moves || static_eval + 100 + 90 * depth <= alpha;
+}
+
+// depth limit to skip moves that lose material
+const int exchange_pruning_limit = 6;
+
+// the move loses so much material that the few plies left won't bring it back
+static inline int is_bad_exchange(int move, int depth)
+{
+    if (get_move_promoted(move)) return 0;
+    
+    // for a quiet move exchange_score() counts a captured pawn that is not there
+    if (get_move_capture(move)) return exchange_score(move) < -60 * depth;
+    
+    return exchange_score(move) - exchange_values[P] < -50 * depth;
 }
 
 // how many plies less to search after passing: more in deep searches and in good positions
@@ -3715,6 +3745,54 @@ static int is_excluded_at_root(int move)
     return 0;
 }
 
+// static evaluation at each ply of the current line, -infinity in check
+static int static_evals[max_ply + 1];
+
+// move that the search of this ply leaves out, to see how good the others are (0 if none)
+static int excluded_moves[max_ply + 1];
+
+// depth from which on the best move of the hash table is compared with all others
+const int singular_depth = 7;
+
+static inline int negamax(int alpha, int beta, int depth);
+
+/*
+    Singular extensions: a move that is much better than all others carries the whole line, so it gets
+    one more ply. All other moves are searched less deeply, against a limit a bit below the score
+    of the hash move. If they stay below it, the hash move is the only good one.
+    
+    Returns 1 for such a move and otherwise 0. "other_moves_fail_high" says that a second move is good
+    enough for a cutoff too.
+*/
+static inline int get_singular_extension(int hash_move, int beta, int depth, int pv_node, int *other_moves_fail_high)
+{
+    tt entry = hash_table[hash_key % hash_entries];
+    
+    if ((entry.hash_key ^ get_hash_signature(&entry)) != hash_key || entry.best_move != hash_move ||
+        entry.depth < depth - 3 || entry.flag == hash_flag_alpha || abs(entry.score) >= mate_score)
+        return 0;
+    
+    int limit = entry.score - 4 * depth;
+    
+    // this search is not a part of the main line
+    int old_follow_pv = follow_pv, old_score_pv = score_pv;
+    follow_pv = 0;
+    score_pv = 0;
+    
+    excluded_moves[ply] = hash_move;
+    int score = negamax(limit - 1, limit, (depth - 1) / 2);
+    excluded_moves[ply] = 0;
+    
+    follow_pv = old_follow_pv;
+    score_pv = old_score_pv;
+    pv_length[ply] = ply;
+    
+    if (score < limit) return 1;
+    
+    *other_moves_fail_high = !pv_node && limit >= beta;
+    return 0;
+}
+
 // negamax alpha beta search
 static inline int negamax(int alpha, int beta, int depth)
 {
@@ -3750,9 +3828,13 @@ static inline int negamax(int alpha, int beta, int depth)
     // a hack by Pedro Castro to figure out whether the current node is PV node or not 
     int pv_node = beta - alpha > 1;
     
+    // the same position is searched without this move, and the result belongs to neither hash entry nor pruning
+    int excluded_move = excluded_moves[ply];
+    excluded_moves[ply] = 0;
+    
     // read hash entry if we're not in a root ply and hash entry is available
     // and current node is not a PV node
-    if (ply && (score = read_hash_entry(alpha, beta, &best_move, depth)) != no_hash_entry && pv_node == 0)
+    if (ply && (score = read_hash_entry(alpha, beta, &best_move, depth)) != no_hash_entry && pv_node == 0 && !excluded_move)
         // if the move has already been searched (hence has a value)
         // we just return the score for this move without searching it
         return score;
@@ -3784,24 +3866,26 @@ static inline int negamax(int alpha, int beta, int depth)
     // legal moves counter
     int legal_moves = 0;
     
-    // get static evaluation score, where the pruning below looks at it
-	int static_eval = (!pv_node && !in_check) ? evaluate() : 0;
+    // get static evaluation score
+    int static_eval = in_check ? 0 : evaluate();
+    static_evals[ply] = in_check ? -infinity : static_eval;
+    
+    // is the position better than before the last two moves
+    int improving = !in_check && ply >= 2 && static_eval > static_evals[ply - 2];
     
     // evaluation pruning / static null move pruning
-	if (depth < 3 && !pv_node && !in_check && abs(beta) < mate_score)
-	{   
-        // define evaluation margin
-		int eval_margin = 120 * depth;
-		
-		// evaluation margin substracted from static evaluation score fails high
-		if (static_eval - eval_margin >= beta)
-		    // evaluation margin substracted from static evaluation score
-			return static_eval - eval_margin;
-	}
+    if (depth <= 7 && !pv_node && !in_check && abs(beta) < mate_score)
+    {
+        // the position may lose that much in the plies left, a bit less if it is getting better
+        int eval_margin = 110 * (depth - (improving && depth > 1));
+        
+        if (static_eval - eval_margin >= beta)
+            return static_eval - eval_margin;
+    }
     
     // null move pruning (in pawn endgames passing is often better than any move),
     // passing can only be good enough if the position is already
-    if (depth >= 3 && !pv_node && !in_check && ply && static_eval >= beta && has_non_pawn_material())
+    if (depth >= 3 && !pv_node && !in_check && !excluded_move && ply && static_eval >= beta && has_non_pawn_material())
     {
         // preserve board state
         copy_board();
@@ -3847,7 +3931,7 @@ static inline int negamax(int alpha, int beta, int depth)
     }
     
     // razoring
-    if (!pv_node && !in_check && depth <= 3)
+    if (!pv_node && !in_check && !excluded_move && depth <= 3)
     {
         // get static eval and add first bonus
         score = static_eval + 125;
@@ -3886,7 +3970,7 @@ static inline int negamax(int alpha, int beta, int depth)
 	}
     
     // without a move to try first the search is slow, a shallower one finds such a move for the next time
-    if (depth >= 4 && ply && !in_check && !best_move) depth--;
+    if (depth >= 4 && ply && !in_check && !best_move && !excluded_move) depth--;
     
     // create move list instance
     moves move_list[1];
@@ -3915,6 +3999,28 @@ static inline int negamax(int alpha, int beta, int depth)
         // this move is the start of another line
         if (ply == 0 && root_excluded_count && is_excluded_at_root(move_list->moves[count]))
             continue;
+        
+        if (move_list->moves[count] == excluded_move)
+            continue;
+        
+        // skip moves that lose material, unless everything else gets mated
+        if (moves_searched && depth <= exchange_pruning_limit && !pv_node && !in_check && alpha > -mate_score &&
+            is_bad_exchange(move_list->moves[count], depth))
+            continue;
+        
+        // look closer at the best move of an earlier search if there is no other good one
+        int extension = 0;
+        
+        if (ply && depth >= singular_depth && !excluded_move && move_list->moves[count] == best_move && ply < 2 * root_depth)
+        {
+            int other_moves_fail_high = 0;
+            extension = get_singular_extension(best_move, beta, depth, pv_node, &other_moves_fail_high);
+            
+            // return 0 if time is up
+            if (stopped == 1) return 0;
+            
+            if (other_moves_fail_high) return beta;
+        }
         
         // nodes searched before this move
         U64 nodes_before = nodes;
@@ -3947,7 +4053,7 @@ static inline int negamax(int alpha, int beta, int depth)
         
         // skip hopeless quiet moves, unless they give check or everything else gets mated
         if (moves_searched && depth <= quiet_pruning_limit && !pv_node && !in_check && alpha > -mate_score &&
-            is_hopeless_quiet_move(move_list->moves[count], depth, moves_searched, static_eval, alpha) &&
+            is_hopeless_quiet_move(move_list->moves[count], depth, moves_searched, static_eval, alpha, improving) &&
             !is_square_attacked(get_ls1b_index(bitboards[(side == white) ? K : k]), side ^ 1))
         {
             // back to the position before the move
@@ -3960,7 +4066,7 @@ static inline int negamax(int alpha, int beta, int depth)
         // full depth search
         if (moves_searched == 0)
             // do normal alpha beta search
-            score = -negamax(-beta, -alpha, depth - 1);
+            score = -negamax(-beta, -alpha, depth - 1 + extension);
         
         // late move reduction (LMR)
         else
@@ -3981,7 +4087,7 @@ static inline int negamax(int alpha, int beta, int depth)
                 int history = history_moves[get_move_piece(move_list->moves[count])][get_move_target(move_list->moves[count])];
                 
                 // search current move with reduced depth:
-                score = -negamax(-alpha - 1, -alpha, depth - 1 - get_late_move_reduction(depth, moves_searched, pv_node, is_killer, history));
+                score = -negamax(-alpha - 1, -alpha, depth - 1 - get_late_move_reduction(depth, moves_searched, pv_node, is_killer, history, improving));
             }
             
             // hack to ensure that full-depth search is done
@@ -4057,7 +4163,7 @@ static inline int negamax(int alpha, int beta, int depth)
             {
                 // store hash entry with the score equal to beta
                 // (without some of its moves the root is another position)
-                if (ply || root_excluded_count == 0)
+                if (!excluded_move && (ply || root_excluded_count == 0))
                     write_hash_entry(beta, best_move, depth, hash_flag_beta);
             
                 // on quiet moves
@@ -4085,6 +4191,10 @@ static inline int negamax(int alpha, int beta, int depth)
             quiet_moves[quiets_searched++] = move_list->moves[count];
     }
     
+    // the left out move is the only one
+    if (excluded_move && legal_moves == 0)
+        return alpha;
+    
     // we don't have any legal moves to make in the current postion
     if (legal_moves == 0)
     {
@@ -4100,7 +4210,7 @@ static inline int negamax(int alpha, int beta, int depth)
     }
     
     // store hash entry with the score equal to alpha
-    if (ply || root_excluded_count == 0)
+    if (!excluded_move && (ply || root_excluded_count == 0))
         write_hash_entry(alpha, best_move, depth, hash_flag);
     
     // node (position) fails low
@@ -4404,9 +4514,13 @@ void search_position(int depth, int varied)
     follow_pv = 0;
     score_pv = 0;
     
+    // good moves of the last search are a good first guess, but count only half
+    for (int piece = P; piece <= k; piece++)
+        for (int square = 0; square < 64; square++)
+            history_moves[piece][square] /= 2;
+    
     // clear helper data structures for search
     memset(killer_moves, 0, sizeof(killer_moves));
-    memset(history_moves, 0, sizeof(history_moves));
     memset(pv_table, 0, sizeof(pv_table));
     memset(pv_length, 0, sizeof(pv_length));
     
@@ -5184,6 +5298,9 @@ void uci_loop()
             
             // clear hash table
             clear_hash_table();
+            
+            // the last game has nothing to do with this one
+            memset(history_moves, 0, sizeof(history_moves));
         }
         // parse UCI "go" command
         else if (strncmp(input, "go", 2) == 0)
