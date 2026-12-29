@@ -2,12 +2,17 @@
 """Tests of the NNUE training tools. The PGN test needs python-chess and tqdm."""
 
 import csv
+import http.server
 import importlib.util
 import io
 import os
+import random
+import re
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -214,6 +219,164 @@ class PackedPositions(unittest.TestCase):
                 weights.append(saved["model_state_dict"])
         for key, value in weights[0].items():
             torch.testing.assert_close(weights[1][key], value)
+
+
+class OwnNetworkTraining(unittest.TestCase):
+    """The scripts around the trainer in tools/nnue_train/bullet"""
+
+    BULLET = TOOLS / "bullet"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def run_tool(self, name, *arguments):
+        return subprocess.run([sys.executable, str(self.BULLET / name), *map(str, arguments)],
+                              capture_output=True, text=True)
+
+    def write_blocks(self, name, count):
+        """Blocks say which source they are from and which number they have."""
+        rng = random.Random(name)
+        blocks = [f"{name} {number} ".encode() + rng.randbytes(rng.randrange(1000, 3000)) for number in range(count)]
+        path = self.folder / name
+        path.write_bytes(b"".join(b"BINP" + struct.pack("<I", len(block)) + block for block in blocks))
+        return path, blocks
+
+    def read_blocks(self, folder):
+        blocks = []
+        for path in sorted(folder.glob("part-*.binpack")):
+            data = path.read_bytes()
+            while data:
+                self.assertEqual(data[:4], b"BINP")
+                length = struct.unpack("<I", data[4:8])[0]
+                blocks.append(data[8:8 + length])
+                self.assertEqual(len(blocks[-1]), length)
+                data = data[8 + length:]
+        return blocks
+
+    def test_mixing_keeps_every_block(self):
+        large, large_blocks = self.write_blocks("large", 900)
+        small, small_blocks = self.write_blocks("small", 300)
+        output = self.folder / "mixed"
+        result = self.run_tool("prepare_data.py", large, small, "--output-dir", output, "--part-mb", 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(len(list(output.glob("part-*.binpack"))), 1)
+
+        blocks = self.read_blocks(output)
+        self.assertEqual([block for block in blocks if block.startswith(b"large")], large_blocks)
+        self.assertEqual([block for block in blocks if block.startswith(b"small")], small_blocks)
+        # each quarter has its share of the small file
+        for start in range(0, 1200, 300):
+            count = sum(block.startswith(b"small") for block in blocks[start:start + 300])
+            self.assertTrue(40 < count < 115, count)
+
+        again = self.run_tool("prepare_data.py", large, small, "--output-dir", output, "--part-mb", 1)
+        self.assertIn("there already", again.stdout)
+
+        # half of each file, in a folder with parts of an earlier run
+        result = self.run_tool("prepare_data.py", large, small, "--output-dir", output, "--share", 0.5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(560 < len(self.read_blocks(output)) < 640)
+
+    def test_broken_data_is_refused(self):
+        path, _ = self.write_blocks("whole", 20)
+        data = path.read_bytes()
+        for name, contents in {"cut": data[:-10], "other": b"PK34" + data}.items():
+            broken = self.folder / name
+            broken.write_bytes(contents)
+            output = self.folder / f"{name}-mixed"
+            result = self.run_tool("prepare_data.py", path, broken, "--output-dir", output)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((output / "done.txt").exists())
+
+    def test_download_goes_on_after_a_lost_connection(self):
+        path, blocks = self.write_blocks("web", 200)
+        data = path.read_bytes()
+        starts = []
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                start = int(re.fullmatch(r"bytes=(\d+)-", self.headers["Range"]).group(1))
+                starts.append(start)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(data) - start))
+                self.end_headers()
+                # the first answer stops in the middle of a block
+                self.wfile.write(data[start:150_001] if len(starts) == 1 else data[start:])
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        output = self.folder / "mixed"
+        environment = {**os.environ, "no_proxy": "127.0.0.1"}
+        result = subprocess.run([sys.executable, str(self.BULLET / "prepare_data.py"), "--output-dir", str(output),
+                                 f"http://127.0.0.1:{server.server_port}/web.binpack"],
+                                capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(starts, [0, 150_001])
+        self.assertEqual(self.read_blocks(output), blocks)
+
+    def write_checkpoint(self):
+        """A network with random numbers as the trainer saves it"""
+        network = load(TOOLS.parents[1] / "tests" / "test_engine.py").OwnNetwork()
+        network.king_area = load(self.BULLET / "export_network.py").KING_AREA
+        whole = self.folder / "whole.nnue"
+        network.write(whole)
+        checkpoint = self.folder / "toto-1"
+        checkpoint.mkdir()
+        data = whole.read_bytes()[64:]
+        # the trainer fills the file up to a multiple of 64 bytes
+        (checkpoint / "quantised.bin").write_bytes(data + (b"bullet" * 11)[:-len(data) % 64])
+        return network, whole, checkpoint
+
+    def test_king_areas_are_the_same_in_both_programs(self):
+        source = (self.BULLET / "src" / "main.rs").read_text()
+        numbers = re.search(r"const KING_AREA: \[usize; 32\] = \[(.*?)\];", source, re.DOTALL).group(1)
+        self.assertEqual([int(number) for number in re.findall(r"\d+", numbers)],
+                         load(self.BULLET / "export_network.py").KING_AREA)
+
+    @unittest.skipUnless(ENGINE.exists(), "needs the engine")
+    def test_export_and_comparison(self):
+        network, whole, checkpoint = self.write_checkpoint()
+        exported = self.folder / "exported.nnue"
+        result = self.run_tool("export_network.py", checkpoint, exported)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(exported.read_bytes(), whole.read_bytes())
+
+        # stands in for the trainer, which needs a GPU for this
+        positions = load(self.BULLET / "compare_scores.py").POSITIONS
+        scores = [network.evaluate(fen) / network.SCALE for fen in positions]
+        trainer = self.folder / "trainer"
+
+        def compare(numbers):
+            lines = [f"{number}\t{fen}" for number, fen in zip(numbers, positions)]
+            trainer.write_text(f"#!{sys.executable}\nprint({chr(10).join(lines)!r})\n")
+            trainer.chmod(0o755)
+            return self.run_tool("compare_scores.py", "--engine", ENGINE, "--trainer", trainer,
+                                 "--checkpoint", checkpoint, "--network", exported)
+
+        result = compare(scores)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("agree", result.stdout)
+        result = compare([scores[0] + 1, *scores[1:]])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1 scores differ", result.stderr)
+
+    def test_export_refuses_other_designs(self):
+        checkpoint = self.folder / "toto-1"
+        checkpoint.mkdir()
+        for contents in (b"x" * 1000, bytes(25176128)):
+            (checkpoint / "quantised.bin").write_bytes(contents)
+            result = self.run_tool("export_network.py", checkpoint, self.folder / "bad.nnue")
+            self.assertIn("error:", result.stderr)
+            self.assertFalse((self.folder / "bad.nnue").exists())
 
 
 if __name__ == "__main__":

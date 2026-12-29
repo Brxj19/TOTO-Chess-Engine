@@ -8,7 +8,7 @@ TOTO is a chess engine implemented in C. This project aims to provide a robust a
 TOTO-Chess-Engine
 ├── src
 │   ├── engine       # the engine: board, moves, search, UCI (toto.c)
-│   ├── sf_nnue      # reads the network of Stockfish 15.1
+│   ├── nnue         # reads the network of Stockfish 15.1, and TOTO's own next one
 │   ├── tce_nnue     # reads TOTO's own networks
 │   ├── book         # reads the opening book
 │   └── cli          # "toto": the commands for people

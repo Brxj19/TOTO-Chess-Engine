@@ -35,7 +35,7 @@
 #endif
 
 // include NNUE wrapper header
-#include "sf_nnue/sf_nnue.h"
+#include "nnue/nnue.h"
 #include "tce_nnue/tce_nnue.h"
 #include "book/book.h"
 #include "version.h"
@@ -2849,9 +2849,8 @@ static int network_score()
         }
     }
     
-    // the units of Stockfish's network are a bit smaller than those of the search
     if (stockfishNnueLoaded)
-        return sf_nnue_evaluate((const uint64_t *)bitboards, side, ply) * 9 / 10;
+        return nnue_evaluate((const uint64_t *)bitboards, side, ply);
     
     return evaluate_material();
 }
@@ -5151,18 +5150,18 @@ static int has_default_eval_file_loaded()
 
 static int load_stockfish_eval_file(const char *path)
 {
-    if (sf_nnue_load(path) == 0)
+    if (nnue_load(path) == 0)
     {
         // scores of the previous network are useless now
         clear_hash_table();
         stockfishNnueLoaded = 1;
         snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", path);
-        printf("info string loaded Stockfish NNUE %s\n", path);
+        printf("info string loaded network %s\n", path);
         fflush(stdout);
         return 0;
     }
 
-    printf("info string failed to load Stockfish NNUE %s; keeping previous evaluator\n", path);
+    printf("info string failed to load network %s; keeping the one before\n", path);
     fflush(stdout);
     return 1;
 }
@@ -5481,7 +5480,7 @@ void init_all(const char *engine_path)
     
     // init NNUE weights
     const char *network = find_file(path, "networks", default_eval_file);
-    if (sf_nnue_load(network) == 0)
+    if (nnue_load(network) == 0)
     {
         stockfishNnueLoaded = 1;
         snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", network);

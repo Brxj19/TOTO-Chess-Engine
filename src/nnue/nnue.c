@@ -1,4 +1,6 @@
 /*
+    Two designs of networks. Both add up 1024 numbers for each side of the board.
+
     The network of Stockfish 15.1:
 
     inputs    22528 for each side: 32 places of the own king (mirrored to the files e to h),
@@ -6,11 +8,18 @@
     sums      1024 numbers for each side, plus 8 for the material ("PSQT")
     layers    1024 -> 16 -> 32 -> 1, eight sets of them, chosen by the number of pieces
 
+    TOTO's own network, trained by tools/nnue_train/bullet:
+
+    inputs    12288 for each side: 16 areas of the own king (mirrored to the files a to d),
+              12 kinds of pieces and 64 squares
+    sums      1024 numbers for each side
+    layer     1024 -> 1, eight of them, chosen by the number of pieces
+
     Only the sums are expensive. A move changes two to four inputs, so they are updated from a
     similar position instead of being added up again.
 */
 
-#include "sf_nnue.h"
+#include "nnue.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,9 +57,41 @@
 #define PIECES 12
 #define MAX_CHANGES 32
 
+/* TOTO's own networks */
+#define OWN_MAGIC "TOTONET"
+#define OWN_VERSION 1u
+#define OWN_KING_AREAS 16
+#define OWN_INPUTS_PER_KING 768
+#define OWN_INPUTS (OWN_KING_AREAS * OWN_INPUTS_PER_KING)
+
+/* a value of 1.0 in the training is 255 in the sums, 64 in the weights of the layer, and
+   255 * 255 / 512 in its inputs */
+#define OWN_ONE 255
+#define OWN_SHIFT 9
+#define OWN_WEIGHT_ONE 64
+
 #define ALIGNED __attribute__((aligned(64)))
 
+/* head of a file of TOTO's own */
 typedef struct {
+    char magic[8];
+    uint32_t version, sums, king_areas, outputs;
+    float scale;                /* score for an output of 1.0 */
+    uint8_t king_area[32];      /* area of the king for its rank * 4 + file */
+    uint32_t checksum;          /* CRC-32 of the rest */
+} own_header_t;
+
+/* A network leaves the parts of the other design untouched, so they take no real memory. */
+typedef struct {
+    int own;                    /* 1 for a network of TOTO */
+
+    struct {
+        int8_t weight[STACKS][SUMS] ALIGNED;
+        float bias[STACKS];
+        float scale;
+        uint8_t king_area[32];
+    } layer;
+
     int16_t bias[SUMS] ALIGNED;
     int16_t weight[INPUTS][SUMS] ALIGNED;
     int32_t material_weight[INPUTS][MATERIAL_SUMS] ALIGNED;
@@ -106,7 +147,61 @@ static int read_bytes(FILE *file, void *data, size_t size)
     return fread(data, 1, size, file) == size;
 }
 
-static int read_network(FILE *file, network_t *net)
+static uint32_t add_to_checksum(uint32_t checksum, const void *data, size_t size)
+{
+    static uint32_t table[256];
+    const uint8_t *bytes = (const uint8_t *)data;
+
+    if (table[1] == 0)
+        for (uint32_t i = 0; i < 256; i++)
+        {
+            table[i] = i;
+            for (int bit = 0; bit < 8; bit++)
+                table[i] = (table[i] >> 1) ^ ((table[i] & 1) ? 0xEDB88320u : 0);
+        }
+
+    checksum = ~checksum;
+    for (size_t i = 0; i < size; i++)
+        checksum = table[(checksum ^ bytes[i]) & 255] ^ (checksum >> 8);
+    return ~checksum;
+}
+
+static int read_own_network(FILE *file, network_t *net)
+{
+    own_header_t header;
+
+    if (!read_bytes(file, &header, sizeof(header)) || memcmp(header.magic, OWN_MAGIC, sizeof(header.magic)) != 0 ||
+        header.version != OWN_VERSION || header.sums != SUMS || header.king_areas != OWN_KING_AREAS ||
+        header.outputs != STACKS || !(header.scale > 0 && header.scale < 100000))
+        return 0;
+
+    for (int place = 0; place < 32; place++)
+        if (header.king_area[place] >= OWN_KING_AREAS)
+            return 0;
+
+    const size_t weights = OWN_INPUTS * sizeof(net->weight[0]);
+
+    if (!read_bytes(file, net->bias, sizeof(net->bias)) ||
+        !read_bytes(file, net->weight, weights) ||
+        !read_bytes(file, net->layer.weight, sizeof(net->layer.weight)) ||
+        !read_bytes(file, net->layer.bias, sizeof(net->layer.bias)) ||
+        fgetc(file) != EOF)
+        return 0;
+
+    uint32_t checksum = add_to_checksum(0, net->bias, sizeof(net->bias));
+    checksum = add_to_checksum(checksum, net->weight, weights);
+    checksum = add_to_checksum(checksum, net->layer.weight, sizeof(net->layer.weight));
+    checksum = add_to_checksum(checksum, net->layer.bias, sizeof(net->layer.bias));
+    if (checksum != header.checksum)
+        return 0;
+
+    net->layer.scale = header.scale;
+    memcpy(net->layer.king_area, header.king_area, sizeof(header.king_area));
+    net->own = 1;
+    return 1;
+}
+
+static int read_stockfish_network(FILE *file, network_t *net)
 {
     uint32_t header[3], hash;
 
@@ -161,7 +256,19 @@ static int read_network(FILE *file, network_t *net)
     return fgetc(file) == EOF;
 }
 
-int sf_nnue_load(const char *path)
+static int read_network(FILE *file, network_t *net)
+{
+    char magic[8];
+
+    if (!read_bytes(file, magic, sizeof(magic)) || fseek(file, 0, SEEK_SET) != 0)
+        return 0;
+
+    net->own = 0;
+    return memcmp(magic, OWN_MAGIC, sizeof(magic)) == 0 ? read_own_network(file, net)
+                                                        : read_stockfish_network(file, net);
+}
+
+int nnue_load(const char *path)
 {
     FILE *file = fopen(path, "rb");
     void *memory = NULL;
@@ -198,6 +305,19 @@ static inline int input_index(int side, int king, int piece, int square)
 
     king ^= flip;
     square ^= flip;
+
+    if (network->own)
+    {
+        /* the king is always on the files a to d */
+        if (king & 4)
+        {
+            king ^= 7;
+            square ^= 7;
+        }
+
+        int area = network->layer.king_area[(king >> 3) * 4 + (king & 3)];
+        return area * OWN_INPUTS_PER_KING + (kind + 6 * theirs) * 64 + square;
+    }
 
     /* the king is always on the files e to h */
     int file = king & 7, rank = king >> 3;
@@ -240,7 +360,7 @@ static void update_sums(sums_t *target, const sums_t *source, const uint64_t bit
         {
             int input = input_index(side, king, piece, __builtin_ctzll(squares));
             added[added_count++] = network->weight[input];
-            for (int i = 0; i < MATERIAL_SUMS; i++)
+            for (int i = 0; i < MATERIAL_SUMS && !network->own; i++)
                 material[i] += network->material_weight[input][i];
         }
 
@@ -248,7 +368,7 @@ static void update_sums(sums_t *target, const sums_t *source, const uint64_t bit
         {
             int input = input_index(side, king, piece, __builtin_ctzll(squares));
             removed[removed_count++] = network->weight[input];
-            for (int i = 0; i < MATERIAL_SUMS; i++)
+            for (int i = 0; i < MATERIAL_SUMS && !network->own; i++)
                 material[i] -= network->material_weight[input][i];
         }
     }
@@ -347,13 +467,15 @@ static const sums_t *get_sums(const uint64_t bitboards[PIECES], int side, int pl
     return target;
 }
 
-/* the 1024 sums of one side become 512 inputs from 0 to 126 */
-static inline void multiply_halves(const int16_t *sum, uint8_t *output)
+/* The 1024 sums of one side become 512 inputs from 0 to 127. Sums are cut to 0..limit (at most 255, so
+   that a product fits into 16 bits without a sign), and products are divided by 2 to the power of shift. */
+static inline __attribute__((always_inline))
+void multiply_halves(const int16_t *sum, uint8_t *output, const int limit, const int shift)
 {
     const int half = SUMS / 2;
 
 #if defined(USE_AVX2)
-    const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi16(127);
+    const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi16(limit);
 
     for (int i = 0; i < half; i += 32)
     {
@@ -367,15 +489,15 @@ static inline void multiply_halves(const int16_t *sum, uint8_t *output)
         b0 = _mm256_max_epi16(_mm256_min_epi16(b0, one), zero);
         b1 = _mm256_max_epi16(_mm256_min_epi16(b1, one), zero);
 
-        __m256i low = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 7);
-        __m256i high = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 7);
+        __m256i low = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), shift);
+        __m256i high = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), shift);
 
         /* packing works on both halves of a register alone, so put the parts back in order */
         _mm256_store_si256((__m256i *)(output + i),
                            _mm256_permute4x64_epi64(_mm256_packus_epi16(low, high), 0xD8));
     }
 #elif defined(USE_NEON)
-    const int16x8_t zero = vdupq_n_s16(0), one = vdupq_n_s16(127);
+    const int16x8_t zero = vdupq_n_s16(0), one = vdupq_n_s16(limit), right = vdupq_n_s16(-shift);
 
     for (int i = 0; i < half; i += 16)
     {
@@ -384,16 +506,18 @@ static inline void multiply_halves(const int16_t *sum, uint8_t *output)
         int16x8_t b0 = vmaxq_s16(vminq_s16(vld1q_s16(sum + half + i), one), zero);
         int16x8_t b1 = vmaxq_s16(vminq_s16(vld1q_s16(sum + half + i + 8), one), zero);
 
-        vst1q_u8(output + i, vcombine_u8(vqshrun_n_s16(vmulq_s16(a0, b0), 7),
-                                         vqshrun_n_s16(vmulq_s16(a1, b1), 7)));
+        uint16x8_t low = vshlq_u16(vreinterpretq_u16_s16(vmulq_s16(a0, b0)), right);
+        uint16x8_t high = vshlq_u16(vreinterpretq_u16_s16(vmulq_s16(a1, b1)), right);
+
+        vst1q_u8(output + i, vcombine_u8(vmovn_u16(low), vmovn_u16(high)));
     }
 #else
     for (int i = 0; i < half; i++)
     {
         int a = sum[i], b = sum[half + i];
-        a = a < 0 ? 0 : a > 127 ? 127 : a;
-        b = b < 0 ? 0 : b > 127 ? 127 : b;
-        output[i] = (uint8_t)(a * b / 128);
+        a = a < 0 ? 0 : a > limit ? limit : a;
+        b = b < 0 ? 0 : b > limit ? limit : b;
+        output[i] = (uint8_t)((a * b) >> shift);
     }
 #endif
 }
@@ -529,7 +653,65 @@ static inline int clamp_to_input(int64_t value)
     return value < 0 ? 0 : value > 127 ? 127 : (int)value;
 }
 
-int sf_nnue_evaluate(const uint64_t bitboards[12], int side, int ply)
+/* sum of inputs * weights for the single layer of TOTO's network */
+static inline int32_t multiply_layer(const uint8_t *input, const int8_t *weight)
+{
+#if defined(USE_AVX2)
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i total = _mm256_setzero_si256();
+
+    for (int i = 0; i < SUMS; i += 32)
+        total = _mm256_add_epi32(total, _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_load_si256((const __m256i *)(input + i)),
+                                 _mm256_load_si256((const __m256i *)(weight + i))), ones));
+
+    __m128i four = _mm_add_epi32(_mm256_castsi256_si128(total), _mm256_extracti128_si256(total, 1));
+    four = _mm_add_epi32(four, _mm_shuffle_epi32(four, 0x4E));
+    four = _mm_add_epi32(four, _mm_shuffle_epi32(four, 0xB1));
+    return _mm_cvtsi128_si32(four);
+#elif defined(USE_NEON)
+    int32x4_t total = vdupq_n_s32(0);
+
+    for (int i = 0; i < SUMS; i += 16)
+    {
+        const int8x16_t inputs = vreinterpretq_s8_u8(vld1q_u8(input + i)), w = vld1q_s8(weight + i);
+    #if defined(__ARM_FEATURE_DOTPROD)
+        total = vdotq_s32(total, inputs, w);
+    #else
+        total = vpadalq_s16(total, vmull_s8(vget_low_s8(inputs), vget_low_s8(w)));
+        total = vpadalq_s16(total, vmull_high_s8(inputs, w));
+    #endif
+    }
+
+    return vaddvq_s32(total);
+#else
+    int32_t total = 0;
+    for (int i = 0; i < SUMS; i++)
+        total += input[i] * weight[i];
+    return total;
+#endif
+}
+
+static int evaluate_own_network(const uint64_t bitboards[PIECES], int side, int ply, int pieces)
+{
+    uint8_t input[SUMS] ALIGNED;
+
+    int stack = (pieces - 2) / 4;
+    if (stack >= STACKS)
+        stack = STACKS - 1;
+
+    multiply_halves(get_sums(bitboards, side, ply)->sum, input, OWN_ONE, OWN_SHIFT);
+    multiply_halves(get_sums(bitboards, side ^ 1, ply)->sum, input + SUMS / 2, OWN_ONE, OWN_SHIFT);
+
+    const float one = (float)OWN_ONE * OWN_ONE / (1 << OWN_SHIFT) * OWN_WEIGHT_ONE;
+    float output = multiply_layer(input, network->layer.weight[stack]) / one + network->layer.bias[stack];
+
+    /* the search uses much less than this, and a bad file must not overflow */
+    float score = output * network->layer.scale;
+    return score > 30000 ? 30000 : score < -30000 ? -30000 : (int)score;
+}
+
+int nnue_evaluate(const uint64_t bitboards[12], int side, int ply)
 {
     uint8_t input_1[SUMS] ALIGNED, input_2[HIDDEN_2_INPUTS] ALIGNED = { 0 };
     int32_t hidden_1[HIDDEN_1] ALIGNED, hidden_2[HIDDEN_2] ALIGNED;
@@ -541,6 +723,9 @@ int sf_nnue_evaluate(const uint64_t bitboards[12], int side, int ply)
     for (int piece = 0; piece < PIECES; piece++)
         pieces += __builtin_popcountll(bitboards[piece]);
 
+    if (network->own)
+        return evaluate_own_network(bitboards, side, ply, pieces);
+
     int stack = (pieces - 1) / 4;
     if (stack >= STACKS)
         stack = STACKS - 1;
@@ -550,8 +735,8 @@ int sf_nnue_evaluate(const uint64_t bitboards[12], int side, int ply)
 
     int material = (own->material[stack] - their->material[stack]) / 2;
 
-    multiply_halves(own->sum, input_1);
-    multiply_halves(their->sum, input_1 + SUMS / 2);
+    multiply_halves(own->sum, input_1, 127, 7);
+    multiply_halves(their->sum, input_1 + SUMS / 2, 127, 7);
 
     memcpy(hidden_1, network->stack[stack].bias_1, sizeof(hidden_1));
     add_products(input_1, GROUPS, &network->stack[stack].weight_1[0][0][0], HIDDEN_1, hidden_1);
@@ -573,5 +758,6 @@ int sf_nnue_evaluate(const uint64_t bitboards[12], int side, int ply)
     /* number 16 goes straight to the output */
     output += (int32_t)((int64_t)hidden_1[HIDDEN_1_USED] * (600 * OUTPUT_SCALE) / (127 * (1 << WEIGHT_SHIFT)));
 
-    return (material + output) / OUTPUT_SCALE;
+    /* the units of Stockfish are a bit smaller than those of the search */
+    return (material + output) / OUTPUT_SCALE * 9 / 10;
 }

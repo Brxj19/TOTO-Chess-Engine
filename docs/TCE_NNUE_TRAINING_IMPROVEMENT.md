@@ -277,3 +277,9 @@ GAMES=50 tools/nnue_train/run_cutechess_opening_match.sh
 ```
 
 The script uses `data/openings/tce_openings_50.epd`, sequential opening order, and repeat/swap sides behavior. If using the Cute Chess GUI instead, load `data/openings/tce_openings_50.epd`, set opening order to sequential, and turn swap sides on.
+
+## The Next Network
+
+These networks learned from too few positions. The next design is larger and is trained with bullet on billions of
+positions from the Stockfish project: see [`tools/nnue_train/bullet`](../tools/nnue_train/bullet/README.md) and
+`notebooks/train_own_network.ipynb`.
