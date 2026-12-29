@@ -313,8 +313,11 @@ int root_depth = 0;
 // nodes searched (or leaf nodes counted by perft)
 U64 nodes;
 
+// moves the clock has to last for when the GUI doesn't say (long games run dry with less)
+#define default_moves_to_go 40
+
 // UCI "movestogo" command moves counter
-int movestogo = 30;
+int movestogo = default_moves_to_go;
 
 // UCI "movetime" command time counter
 int movetime = -1;
@@ -3594,6 +3597,9 @@ const int full_depth_moves = 4;
 // depth limit to consider reduction
 const int reduction_limit = 3;
 
+// depth limit to skip quiet moves that look hopeless
+const int quiet_pruning_limit = 5;
+
 // how many plies less to search a late quiet move [depth][moves searched before it]
 int late_move_reductions[max_ply + 1][64];
 
@@ -3623,6 +3629,15 @@ static inline int get_late_move_reduction(int depth, int count, int pv_node, int
     if (reduction > depth - 2) reduction = depth - 2;
     
     return (reduction < 1) ? 1 : reduction;
+}
+
+/* A quiet move that is hardly worth a search near the leaves: enough better sorted moves
+   failed already, or the position is so bad that a quiet move won't save it */
+static inline int is_hopeless_quiet_move(int move, int depth, int moves_searched, int static_eval, int alpha)
+{
+    if (get_move_capture(move) || get_move_promoted(move)) return 0;
+    
+    return moves_searched >= 3 + depth * depth || static_eval + 100 + 90 * depth <= alpha;
 }
 
 // first legal move of the side to move (0 on checkmate or stalemate)
@@ -3745,7 +3760,7 @@ static inline int negamax(int alpha, int beta, int depth)
     int legal_moves = 0;
     
     // get static evaluation score, where the pruning below looks at it
-	int static_eval = (depth <= 3 && !pv_node && !in_check) ? evaluate() : 0;
+	int static_eval = (depth <= quiet_pruning_limit && !pv_node && !in_check) ? evaluate() : 0;
     
     // evaluation pruning / static null move pruning
 	if (depth < 3 && !pv_node && !in_check && abs(beta) < mate_score)
@@ -3901,6 +3916,18 @@ static inline int negamax(int alpha, int beta, int depth)
         
         // increment legal moves
         legal_moves++;
+        
+        // skip hopeless quiet moves, unless they give check or everything else gets mated
+        if (moves_searched && depth <= quiet_pruning_limit && !pv_node && !in_check && alpha > -mate_score &&
+            is_hopeless_quiet_move(move_list->moves[count], depth, moves_searched, static_eval, alpha) &&
+            !is_square_attacked(get_ls1b_index(bitboards[(side == white) ? K : k]), side ^ 1))
+        {
+            // back to the position before the move
+            ply--;
+            repetition_index--;
+            take_back();
+            continue;
+        }
         
         // full depth search
         if (moves_searched == 0)
@@ -4585,7 +4612,7 @@ void reset_time_control()
     infinite = 0;
     open_ended = 0;
     node_limit = 0;
-    movestogo = 30;
+    movestogo = default_moves_to_go;
     movetime = -1;
     ttime = -1;
     inc = 0;
@@ -4665,7 +4692,7 @@ static void set_clock_time(int time_left, int move_overhead)
     int usable = time_left - move_overhead;
     
     // number of moves the time has to last for
-    int moves_left = movestogo < 1 ? 30 : movestogo;
+    int moves_left = movestogo < 1 ? default_moves_to_go : movestogo;
     
     // planned time, and the most a difficult move may take
     double planned = (double)usable / moves_left + inc * 0.8;

@@ -344,14 +344,30 @@ class TimeControl(EngineTestCase):
         self.assertLess(time.monotonic() - start, 1)
 
     def test_a_clear_move_takes_less_time_than_an_open_position(self):
-        clock = "wtime 30000 btime 30000"
+        def total_time(positions):
+            total = 0
+            for fen, expected in positions:
+                self.engine.ask("ucinewgame\nisready", "readyok")
+                self.engine.send("position fen " + fen)
+                start = time.monotonic()
+                move, _ = self.engine.go("wtime 30000 btime 30000")
+                total += time.monotonic() - start
+                if expected:
+                    self.assertEqual(move, expected)
+            return total
+
+        # A search ends only after a whole depth, so one position alone is a matter of luck
         # The queen can be taken for nothing
-        self.engine.send("position fen 4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1")
-        start = time.monotonic()
-        move, _ = self.engine.go(clock)
-        clear = time.monotonic() - start
-        self.assertEqual(move, "e4d5")
-        self.assertLess(clear, self.search_time(clock))
+        clear = total_time([
+            ("4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1", "e4d5"),
+            ("r3k2r/ppp2ppp/2n2n2/3q4/3P4/2N2N2/PPP2PPP/R2QK2R w KQkq - 0 10", "c3d5"),
+        ])
+        # Middlegames with many good moves
+        open_positions = total_time([
+            ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", None),
+            ("r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8", None),
+        ])
+        self.assertLess(clear, open_positions)
 
     def test_the_clock_lasts_for_a_whole_game(self):
         left = 2.0
@@ -737,6 +753,14 @@ class Openings(unittest.TestCase):
         engine.send("position startpos", "go infinite")
         time.sleep(0.1)
         self.assertNotIn("a2a3", engine.ask("stop", "bestmove")[-1])
+
+    def test_own_book_leaves_out_a_bad_line(self):
+        # Black is a pawn behind after 5...Be7 6.dxe5 dxe5 7.Ng5, so the line may not even begin
+        moves = "e2e4 e7e5 g1f3 d7d6 d2d4 b8d7 f1c4"
+        engine = Engine()
+        self.addCleanup(engine.close)
+        engine.send("position startpos moves " + moves)
+        self.assertNotIn("info string book move", engine.ask("go wtime 400 btime 400", "bestmove"))
 
     def test_book_can_be_switched_off(self):
         engine = self.engine_with_book([(self.KEYS[0][0], self.code("a2a3"), 1)])
