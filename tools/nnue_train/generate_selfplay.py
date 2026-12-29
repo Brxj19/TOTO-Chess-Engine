@@ -20,6 +20,8 @@ CSV_COLUMNS = ["fen", "eval_cp", "best_move", "nodes", "result"]
 MAX_PLIES = 240
 # a game this one-sided teaches nothing new after a few moves
 DECIDED_CP = 1000
+# the engine shows 100 for a pawn, but its networks are trained in the units of its search (see train_packed.py)
+SEARCH_UNITS = 2.4
 DECIDED_PLIES = 4
 
 
@@ -54,7 +56,7 @@ class Engine:
         for line in self.process.stdout:
             words = line.split()
             if words[:3] == ["info", "score", "cp"]:
-                score = int(words[3])
+                score = round(int(words[3]) * SEARCH_UNITS)
             elif words[:3] == ["info", "score", "mate"]:
                 score = None
             elif words[:1] == ["bestmove"]:

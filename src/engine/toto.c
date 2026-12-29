@@ -264,7 +264,7 @@ char engine_folder[4096] = "";
 
 #define default_eval_file "nn-eba324f53044.nnue"
 
-// opening book, and how much worse a move may be to be played for a change (in centipawns, 0 is off)
+// opening book, and how much worse a move may be to be played for a change (in search units, 0 is off)
 #define default_book_file "toto-book.bin"
 #define variety_moves 12
 int own_book = 1;
@@ -4197,6 +4197,16 @@ static void restore_line(const pv_line *line)
     memcpy(pv_table[0], line->moves, sizeof(line->moves));
 }
 
+/* The network and the search count in the units of an older Stockfish, where a pawn is worth
+   about 240. People and chess apps expect today's Stockfish scale, where it is 100. */
+#define search_units_per_pawn 240
+
+static int to_centipawns(int score)
+{
+    int half = search_units_per_pawn / 2;
+    return (score * 100 + (score < 0 ? -half : half)) / search_units_per_pawn;
+}
+
 // UCI info about a line, the number of the line is left out when there's only one
 static void print_line(const pv_line *line, int number, int depth, long long time)
 {
@@ -4207,7 +4217,7 @@ static void print_line(const pv_line *line, int number, int depth, long long tim
     else if (score > mate_score && score < mate_value)
         printf("info score mate %d ", (mate_value - score) / 2 + 1);
     else
-        printf("info score cp %d ", score);
+        printf("info score cp %d ", to_centipawns(score));
     
     printf("depth %d ", depth);
     if (number) printf("multipv %d ", number);
@@ -5041,7 +5051,7 @@ void uci_loop()
         else if (strncmp(input, "eval", 4) == 0)
         {
             int score = evaluate();
-            printf("info string eval %d\n", score);
+            printf("info string eval %d\n", score); // in the units of the search
         }
         
         // print the key of the position in an opening book (not a part of UCI, for tests)
