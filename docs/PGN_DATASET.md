@@ -274,7 +274,7 @@ To use the Stockfish backend explicitly in the same session:
 
 ```text
 setoption name EvalBackend value stockfish
-setoption name EvalFile value nn-eba324f53044.nnue
+setoption name EvalFile value nn-ad9b42354671.nnue
 ```
 
 Automated backend regression:

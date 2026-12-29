@@ -31,7 +31,7 @@ LDFLAGS = -lm
 # compiled files go here, the two programs stay in the main folder
 BUILD = build
 
-ENGINE_SRC = $(wildcard src/engine/*.c src/nnue/*.cpp src/tce_nnue/*.c src/book/*.c)
+ENGINE_SRC = $(wildcard src/engine/*.c src/sf_nnue/*.c src/tce_nnue/*.c src/book/*.c)
 CLI_SRC = $(wildcard src/cli/*.cpp)
 OBJ = $(patsubst src/%,$(BUILD)/%.o,$(ENGINE_SRC))
 CLI_OBJ = $(patsubst src/%,$(BUILD)/%.o,$(CLI_SRC))
