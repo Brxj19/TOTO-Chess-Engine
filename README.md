@@ -119,6 +119,10 @@ full screen app for the terminal. Add `tce` as an engine there.
    bookkey    (key of the position in an opening book)
    ```
 
+To let TOTO think on several processor cores at once, set `Threads`, for example `setoption name Threads value 4`.
+The default is 1, and TOTO never uses more than the computer has cores. The threads share one hash table, so they
+need little extra memory, and they step back when other programs need the processor. Not on Windows yet.
+
 To see more than one good move, set `MultiPV`, for example `setoption name MultiPV value 3`. Each line of the
 answer has its number then (`multipv 2`). This is for analysis: in a game it only takes time away from the best move.
 

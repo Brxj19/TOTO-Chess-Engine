@@ -47,7 +47,7 @@ To play against TOTO, open its page on Lichess with your own account and choose 
 
 `tools/lichess/config.yml` has them, with a comment for each. Restart the bot after a change. Now TOTO plays
 
-- one game at a time, on one processor core;
+- one game at a time, on three processor cores (`Threads`);
 - standard chess, rated or casual, from 1 to 30 minutes for each player. Bullet against bots needs an increment;
 - the first moves from `books/toto-book.bin`;
 - endings with 7 pieces or fewer from [Lichess's endgame tables](https://lichess.org/blog/W3WeMyQAACQAdfAL/7-piece-syzygy-tablebases-are-complete).
