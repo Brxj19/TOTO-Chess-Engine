@@ -28,6 +28,9 @@
     # include <sys/time.h>
     # include <sys/select.h>
     # include <time.h>
+    # include <signal.h>
+    # include <sys/mman.h>
+    # include <sys/wait.h>
 #endif
 
 // include NNUE wrapper header
@@ -550,8 +553,55 @@ void read_input()
     if (input_closed && open_ended) stopped = 1;
 }
 
+/*
+  With several threads the main search gets helpers. They search the same position and share
+  only the hash table, so the main search finds many positions there already.
+  A helper is a copy of the whole process (fork), because the search lives in global variables.
+*/
+#define max_threads 64
+
+// number of searches at the same time, option "Threads" (never more than the computer has cores)
+static int threads = 1;
+
+// 0 in the main process, helpers count from 1
+static int helper_number = 0;
+
+// running helpers of the main process
+static int helpers_count = 0;
+
+// nodes searched by every helper, in memory that all processes share
+static volatile U64 *helper_nodes = NULL;
+
+// nodes of the main search and its helpers
+static U64 get_all_nodes()
+{
+    U64 all_nodes = nodes;
+    
+    for (int helper = 1; helper <= helpers_count; helper++)
+        all_nodes += helper_nodes[helper];
+    
+    return all_nodes;
+}
+
+#ifndef WIN64
+// the process that started this helper
+static pid_t main_process;
+#endif
+
 // a bridge function to interact between search and GUI input
 static void communicate() {
+    #ifndef WIN64
+    // the main process alone talks to the GUI and stops its helpers
+    if (helper_number)
+    {
+        helper_nodes[helper_number] = nodes;
+        
+        // it's gone without stopping this helper
+        if (getppid() != main_process) _exit(0);
+        return;
+    }
+    #endif
+    
 	// if time is up break here (depth 1 always completes, so there is a move to play)
     if(timeset == 1 && root_depth > 1 && get_time_ms() >= stoptime) {
 		// tell engine to stop calculating
@@ -559,7 +609,7 @@ static void communicate() {
 	}
 	
     // same for the node limit
-    if (node_limit && root_depth > 1 && nodes >= node_limit)
+    if (node_limit && root_depth > 1 && get_all_nodes() >= node_limit)
         stopped = 1;
 	
     // read GUI input
@@ -3061,7 +3111,7 @@ int hash_entries = 0;
 
 // transposition table data structure
 typedef struct {
-    U64 hash_key;   // "almost" unique chess position identifier
+    U64 hash_key;   // "almost" unique chess position identifier, mixed with the data below
     int depth;      // current search depth
     int flag;       // flag the type of node (fail-low/fail-high/PV) 
     int score;      // score (alpha/beta/PV)
@@ -3070,6 +3120,52 @@ typedef struct {
 
 // define TT instance
 tt *hash_table = NULL;
+
+// bytes of the hash table if it's shared with helpers, otherwise 0
+static size_t shared_hash_size = 0;
+
+// Two searches can write to the same entry at once and leave a mix of both. The key is stored
+// mixed with the data (XOR), so such an entry matches no position.
+static inline U64 get_hash_signature(const tt *hash_entry)
+{
+    U64 data[2];
+    memcpy(data, &hash_entry->depth, sizeof(data));
+    return data[0] ^ data[1];
+}
+
+// free memory of the hash table
+static void free_hash_table()
+{
+    #ifndef WIN64
+    if (shared_hash_size)
+        munmap(hash_table, shared_hash_size);
+    else
+    #endif
+        free(hash_table);
+    
+    hash_table = NULL;
+    shared_hash_size = 0;
+}
+
+// allocate memory for the hash table, helpers need to see it too
+static void allocate_hash_table(size_t size)
+{
+    #ifndef WIN64
+    if (threads > 1)
+    {
+        void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        
+        if (memory != MAP_FAILED)
+        {
+            hash_table = (tt *)memory;
+            shared_hash_size = size;
+        }
+        return;
+    }
+    #endif
+    
+    hash_table = (tt *)malloc(size);
+}
 
 // clear TT (hash table)
 void clear_hash_table()
@@ -3103,13 +3199,10 @@ void init_hash_table(int mb)
 
     // free hash table if not empty
     if (hash_table != NULL)
-    {
-        // free hash table dynamic memory
-        free(hash_table);
-    }
+        free_hash_table();
      
     // allocate memory
-    hash_table = (tt *) malloc(hash_entries * sizeof(tt));
+    allocate_hash_table(hash_entries * sizeof(tt));
 
     // if allocation has failed
     if (hash_table == NULL)
@@ -3144,10 +3237,12 @@ static inline int read_hash_entry(int alpha, int beta, int* best_move, int depth
 {
     // create a TT instance pointer to particular hash entry storing
     // the scoring data for the current board position if available
-    tt *hash_entry = &hash_table[hash_key % hash_entries];
+    // (a copy, because another search can change the entry at any time)
+    tt entry = hash_table[hash_key % hash_entries];
+    tt *hash_entry = &entry;
     
     // make sure we're dealing with the exact position we need
-    if (hash_entry->hash_key == hash_key)
+    if ((hash_entry->hash_key ^ get_hash_signature(hash_entry)) == hash_key)
     {
         // make sure that we match the exact depth our search is now at
         if (hash_entry->depth >= depth)
@@ -3192,6 +3287,7 @@ static inline void write_hash_entry(int score, int best_move, int depth, int has
     // create a TT instance pointer to particular hash entry storing
     // the scoring data for the current board position if available
     tt *hash_entry = &hash_table[hash_key % hash_entries];
+    tt entry = *hash_entry;
 
     // store score independent from the actual path
     // from root node (position) to current node (position)
@@ -3199,14 +3295,15 @@ static inline void write_hash_entry(int score, int best_move, int depth, int has
     if (score > mate_score) score += ply;
 
     // when no move was good enough, the best one of an earlier search is still a good first try
-    if (!best_move && hash_entry->hash_key == hash_key) best_move = hash_entry->best_move;
+    if (!best_move && (entry.hash_key ^ get_hash_signature(&entry)) == hash_key) best_move = entry.best_move;
 
     // write hash entry data 
-    hash_entry->hash_key = hash_key;
-    hash_entry->score = score;
-    hash_entry->flag = hash_flag;
-    hash_entry->depth = depth;
-    hash_entry->best_move = best_move;
+    entry.score = score;
+    entry.flag = hash_flag;
+    entry.depth = depth;
+    entry.best_move = best_move;
+    entry.hash_key = hash_key ^ get_hash_signature(&entry);
+    *hash_entry = entry;
 }
 
 // enable PV move scoring
@@ -4254,7 +4351,7 @@ static void print_line(const pv_line *line, int number, int depth, long long tim
     
     printf("depth %d ", depth);
     if (number) printf("multipv %d ", number);
-    printf("nodes %llu time %lld pv ", nodes, time);
+    printf("nodes %llu time %lld pv ", get_all_nodes(), time);
     
     for (int count = 0; count < line->length; count++)
     {
@@ -4263,6 +4360,127 @@ static void print_line(const pv_line *line, int number, int depth, long long tim
     }
     
     printf("\n");
+}
+
+#ifndef WIN64
+static pid_t helper_processes[max_threads];
+
+// search the current position deeper and deeper until the main process stops this helper
+static void run_helper(int depth)
+{
+    static pv_line line;
+    
+    line.length = 0;
+    line.alpha = -infinity;
+    line.beta = infinity;
+    
+    // every other helper is one ply ahead, so that they don't all do the same at the same time
+    for (int current_depth = 1 + helper_number % 2; current_depth <= depth; current_depth++)
+    {
+        root_depth = current_depth;
+        follow_pv = 1;
+        
+        int score = negamax(line.alpha, line.beta, current_depth);
+        
+        // outside of the window, so search again with a full one
+        if (score <= line.alpha || score >= line.beta)
+        {
+            follow_pv = 1;
+            score = negamax(-infinity, infinity, current_depth);
+        }
+        
+        save_line(&line, score);
+    }
+    
+    helper_nodes[helper_number] = nodes;
+    _exit(0);
+}
+#endif
+
+// start the helpers of the main search, they begin with a copy of everything it knows
+static void start_helpers(int depth)
+{
+    #ifndef WIN64
+    if (threads < 2 || helper_nodes == NULL || !shared_hash_size)
+        return;
+    
+    main_process = getpid();
+    
+    for (int helper = 1; helper < threads; helper++)
+    {
+        helper_nodes[helper] = 0;
+        pid_t process = fork();
+        
+        if (process == 0)
+        {
+            helper_number = helper;
+            
+            // other programs on the computer go first
+            if (nice(5) < 0) errno = 0;
+            run_helper(depth);
+        }
+        
+        // the search works with fewer helpers too
+        if (process < 0)
+        {
+            printf("info string couldn't start more than %d threads\n", helper);
+            break;
+        }
+        
+        helper_processes[helper] = process;
+        helpers_count = helper;
+    }
+    #endif
+}
+
+// stop all helpers
+static void stop_helpers()
+{
+    #ifndef WIN64
+    for (int helper = 1; helper <= helpers_count; helper++)
+        kill(helper_processes[helper], SIGKILL);
+    
+    for (int helper = 1; helper <= helpers_count; helper++)
+        while (waitpid(helper_processes[helper], NULL, 0) < 0 && errno == EINTR);
+    
+    helpers_count = 0;
+    #endif
+}
+
+// set the number of threads, the hash table has to move into memory that all of them share
+static void set_threads(int count, int hash_mb)
+{
+    if (count < 1) count = 1;
+    if (count > max_threads) count = max_threads;
+    
+    #ifdef WIN64
+    if (count > 1) printf("info string this system allows only one thread\n");
+    #else
+    int cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores > 0 && count > cores)
+    {
+        count = cores;
+        printf("info string this computer has %d cores, using %d threads\n", cores, count);
+    }
+    
+    if (count > 1 && helper_nodes == NULL)
+    {
+        void *memory = mmap(NULL, max_threads * sizeof(U64), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        
+        if (memory == MAP_FAILED)
+        {
+            printf("info string couldn't share memory between threads\n");
+            return;
+        }
+        helper_nodes = (volatile U64 *)memory;
+    }
+    
+    int was_shared = threads > 1;
+    threads = count;
+    
+    if (was_shared != (threads > 1))
+        init_hash_table(hash_mb);
+    #endif
 }
 
 // search position for the best move, "varied" allows a move that is nearly as good
@@ -4317,6 +4535,9 @@ void search_position(int depth, int varied)
     // a forced move needs no thinking
     if (softtime && legal_moves == 1)
         depth = 1;
+    
+    else
+        start_helpers(depth);
  
     // iterative deepening
     for (int current_depth = 1; current_depth <= depth; current_depth++)
@@ -4426,6 +4647,8 @@ void search_position(int depth, int varied)
         last_best_move = pv_table[0][0];
         last_score = score;
     }
+
+    stop_helpers();
 
     // "go infinite" ends only on "stop", even if there's nothing left to search
     while (infinite && !stopped)
@@ -5106,6 +5329,7 @@ void uci_loop()
             printf("id name TCE %s\n", version);
             printf("id author Brxj19\n");
             printf("option name Hash type spin default 64 min 4 max %d\n", max_hash);
+            printf("option name Threads type spin default 1 min 1 max %d\n", max_threads);
             printf("option name EvalBackend type combo default tce var stockfish var tce\n");
             printf("option name EvalFile type string default nn-eba324f53044.nnue\n");
             printf("option name Depth type spin default 64 min 1 max 64\n");
@@ -5126,6 +5350,10 @@ void uci_loop()
             // set hash table size in MB
             printf("info string hash table size set to %dMB\n", mb);
             init_hash_table(mb);
+        }
+        else if (strstr(input, "setoption name Threads") != NULL) {
+            char *value = option_text(input);
+            if (value != NULL) set_threads(atoi(value), mb);
         }
         else if (strstr(input, "setoption name EvalBackend") != NULL) {
             char value[32];
@@ -5268,7 +5496,7 @@ int main(int argc, char **argv)
     uci_loop();
 
     // free hash table memory on exit
-    free(hash_table);
+    free_hash_table();
 
     return 0;
 }

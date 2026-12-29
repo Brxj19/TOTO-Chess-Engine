@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -417,6 +418,65 @@ class TimeControl(EngineTestCase):
     def test_depth_limits(self):
         for depth in ("0", "-3", "1"):
             self.search_time("depth " + depth)
+
+
+@unittest.skipIf(os.name == "nt", "one thread only on Windows")
+class Threads(EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.engine.send("setoption name Threads value 3")
+
+    def helpers(self):
+        """Process ids of the helper searches."""
+        result = subprocess.run(["pgrep", "-P", str(self.engine.process.pid)], text=True, capture_output=True)
+        return [int(line) for line in result.stdout.split()]
+
+    def test_helpers_run_only_during_a_search(self):
+        for _ in range(3):
+            self.engine.send("position startpos", "go infinite")
+            self.engine.wait_for("info score")
+            self.assertEqual(len(self.helpers()), min(3, os.cpu_count()) - 1)
+            self.engine.ask("stop", "bestmove")
+            self.assertEqual(self.helpers(), [])
+
+    def test_never_more_threads_than_cores(self):
+        self.engine.send("setoption name Threads value 64", "position startpos", "go infinite")
+        self.engine.wait_for("info score")
+        self.assertLess(len(self.helpers()), os.cpu_count())
+        self.engine.ask("stop", "bestmove")
+
+    def test_helpers_end_with_the_engine(self):
+        self.engine.send("position startpos", "go infinite")
+        self.engine.wait_for("info score")
+        helpers = self.helpers()
+        self.engine.process.kill()
+        self.engine.process.wait()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(self.is_running(helper) for helper in helpers):
+            time.sleep(0.05)
+        self.assertFalse([helper for helper in helpers if self.is_running(helper)])
+
+    @staticmethod
+    def is_running(process):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], text=True, capture_output=True).stdout
+        return bool(state.strip()) and not state.strip().startswith("Z")
+
+    def test_results_stay_right(self):
+        for hash_size in (4, 64):
+            self.engine.send(f"setoption name Hash value {hash_size}")
+            for fen, score in (("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", "mate 2 "),
+                               ("k7/8/1K6/8/8/8/8/7R b - - 0 1", "mate -1 ")):
+                with self.subTest(hash_size=hash_size, fen=fen):
+                    self.position(fen)
+                    self.assertIn(score, self.engine.go("depth 6")[1][-1])
+
+    def test_back_to_one_thread(self):
+        self.engine.go("depth 8")
+        self.engine.send("setoption name Threads value 1", "setoption name Hash value 64", "ucinewgame")
+        one = self.engine.go("depth 8")
+        self.engine.send("ucinewgame")
+        nodes = [re.search(r"nodes (\d+)", info[-1])[1] for _, info in (one, self.engine.go("depth 8"))]
+        self.assertEqual(nodes[0], nodes[1])
 
 
 class Uci(EngineTestCase):

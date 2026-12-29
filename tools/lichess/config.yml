@@ -41,8 +41,9 @@ engine:
     offer_draw_moves: 10
     offer_draw_pieces: 10
 
-  uci_options:                     # TOTO has no options for threads or tablebases
-    Hash: 256
+  uci_options:
+    Threads: 3                     # processor cores TOTO may use, leave at least one for yourself
+    Hash: 128                      # megabytes, shared by all threads
     OwnBook: false
 
 move_overhead: 1000                # milliseconds kept for the way to Lichess and back
