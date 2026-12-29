@@ -24,8 +24,8 @@ else ifneq ($(ARCH),generic)
 endif
 
 OPT = -O3 -ffast-math
-CFLAGS = $(OPT) $(SIMD) -Isrc
-CXXFLAGS = $(OPT) $(SIMD) -Isrc
+CFLAGS = $(OPT) $(SIMD) -Isrc -I$(BUILD)
+CXXFLAGS = $(OPT) $(SIMD) -Isrc -I$(BUILD)
 LDFLAGS = -lm
 
 # compiled files go here, the two programs stay in the main folder
@@ -75,6 +75,14 @@ $(BUILD)/%.cpp.o: src/%.cpp $(BUILD)/flags
 $(BUILD)/flags: FORCE
 	@mkdir -p $(@D)
 	@echo '$(CC) $(CXX) $(CFLAGS)' | cmp -s - $@ || echo '$(CC) $(CXX) $(CFLAGS)' > $@
+
+# the commit of this build, for "--version". The file is written only when the commit changes
+COMMIT := $(shell git describe --always --exclude "*" --dirty=", changed" 2>/dev/null || echo "unknown commit")
+$(BUILD)/commit.h: FORCE
+	@mkdir -p $(@D)
+	@echo '#define TOTO_COMMIT "$(COMMIT)"' | cmp -s - $@ || echo '#define TOTO_COMMIT "$(COMMIT)"' > $@
+
+$(BUILD)/engine/toto.c.o $(BUILD)/cli/main.cpp.o: $(BUILD)/commit.h
 
 -include $(OBJ:.o=.d) $(CLI_OBJ:.o=.d)
 

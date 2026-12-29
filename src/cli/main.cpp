@@ -1,5 +1,6 @@
 // "toto": play and analyse chess in the terminal with the TCE engine.
 #include "commands.hpp"
+#include "version.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -39,6 +40,11 @@ int main(int argc, char **argv)
     if (arguments.empty() || arguments[0] == "help" || arguments[0] == "--help" || arguments[0] == "-h")
     {
         print_help();
+        return 0;
+    }
+    if (arguments[0] == "version" || arguments[0] == "--version")
+    {
+        std::cout << "TOTO " << TOTO_VERSION << " (" << TOTO_COMMIT << ")\n";
         return 0;
     }
     return run_command(program, arguments[0], {arguments.begin() + 1, arguments.end()});

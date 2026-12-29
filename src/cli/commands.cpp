@@ -488,7 +488,8 @@ void print_help()
                  "  toto show [FEN]          draw a position and list its legal moves\n"
                  "      --moves \"e4 e5\", --flip\n"
                  "  toto bench [--depth N]   measure the speed of the engine\n"
-                 "  toto perft N [FEN]       count positions, to test the rules\n\n"
+                 "  toto perft N [FEN]       count positions, to test the rules\n"
+                 "  toto version             show the version and its commit\n\n"
                  "The engine itself is \"tce\". Chess apps that speak UCI use that program.\n"
                  "Tempo is such an app, for the desktop and the terminal: https://github.com/Brxj19/Tempo\n";
 }

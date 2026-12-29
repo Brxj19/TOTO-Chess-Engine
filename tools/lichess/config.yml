@@ -74,12 +74,12 @@ challenge:
   max_recent_bot_challenges: 4
 
 greeting:
-  hello: "Hi {opponent}! I'm TOTO, a chess engine written in C. Good luck!"
+  hello: "Hi {opponent}! I'm TOTO {VERSION}, a chess engine written in C. Good luck!"
   goodbye: "Good game, {opponent}!"
-  hello_spectators: "Hi! I'm TOTO, a chess engine."
+  hello_spectators: "Hi! I'm TOTO {VERSION}, a chess engine."
   goodbye_spectators: "Thanks for watching!"
 
-pgn_directory: "{TOTO}/data/lichess-games"
+pgn_directory: "{TOTO}/data/lichess-games/{VERSION}"   # a folder for each version
 pgn_file_grouping: "all"
 
 matchmaking:
