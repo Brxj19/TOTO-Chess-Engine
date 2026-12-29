@@ -122,6 +122,8 @@ full screen app for the terminal. Add `tce` as an engine there.
 To see more than one good move, set `MultiPV`, for example `setoption name MultiPV value 3`. Each line of the
 answer has its number then (`multipv 2`). This is for analysis: in a game it only takes time away from the best move.
 
+Scores use the scale of today's Stockfish: `cp 100` is one pawn (TOTO showed about 2.4 times as much before).
+
 ## Opening book and Variety
 
 Without them TOTO nearly always plays the same opening. Set them in your chess app, or with `setoption`:
@@ -130,7 +132,7 @@ Without them TOTO nearly always plays the same opening. Set them in your chess a
 |---|---|---|
 | `OwnBook` | `true` | Plays the first moves from the opening book, at once |
 | `BookFile` | `toto-book.bin` | Any opening book in the Polyglot format (`.bin`) |
-| `Variety` | `0` (off) | How much worse than the best move a move may be, in hundredths of a pawn. TOTO chooses at random between the moves that are good enough, in the first 12 moves of a game. 10 to 20 is a good start, more makes TOTO weaker |
+| `Variety` | `0` (off) | How much worse than the best move a move may be, in the units of the search (240 is one pawn). TOTO chooses at random between the moves that are good enough, in the first 12 moves of a game. 10 to 20 is a good start, more makes TOTO weaker |
 
 Both work only in games on the clock (`go wtime ... btime ...`) and in `./toto play`. Analysis always gets the
 best move of a real search.

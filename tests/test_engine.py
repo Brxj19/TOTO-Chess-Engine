@@ -228,6 +228,24 @@ class Search(EngineTestCase):
         self.engine.sync()
 
 
+SHOWN_SCORES = [
+    ("rnbqkbnr/1ppp1ppp/8/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 0 4", 346),
+    ("6k1/pp3ppp/8/8/3P4/8/PP3PPP/6K1 w - - 0 1", 336),
+    ("r4rk1/ppp2ppp/2n5/3q4/3P4/4BN2/PP3PPP/R2Q1RK1 w - - 0 14", 522),
+    ("r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8", 5),
+]
+
+
+class ShownScore(EngineTestCase):
+    def test_same_scale_as_stockfish(self):
+        # Stockfish 16's score for each position, TOTO used to show 2.4 times as much
+        for fen, stockfish in SHOWN_SCORES:
+            with self.subTest(fen=fen):
+                self.position(fen)
+                score = int(self.engine.go("depth 10")[1][-1].split()[3])
+                self.assertAlmostEqual(score, stockfish, delta=max(40, abs(stockfish) * 0.4))
+
+
 class SeveralLines(EngineTestCase):
     def lines(self, fen, count, limit="depth 7"):
         """The lines of the last finished iteration: (number, score, moves)."""
