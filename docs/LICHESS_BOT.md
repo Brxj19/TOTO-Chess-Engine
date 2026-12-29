@@ -49,6 +49,8 @@ To play against TOTO, open its page on Lichess with your own account and choose 
 
 - one game at a time, on one processor core;
 - standard chess, rated or casual, from 1 to 30 minutes for each player. Bullet against bots needs an increment;
-- the first moves from `books/toto-book.bin`.
+- the first moves from `books/toto-book.bin`;
+- endings with 7 pieces or fewer from [Lichess's endgame tables](https://lichess.org/blog/W3WeMyQAACQAdfAL/7-piece-syzygy-tablebases-are-complete).
+  They know the right result, so TOTO also accepts a draw there. These last moves are then not its own. To let TOTO play them alone, set `online_egtb` to `enabled: false`.
 
 Its games are saved in `data/lichess-games`, and Tempo can import them. Bots can't play in Lichess tournaments and are not in its leaderboards.
