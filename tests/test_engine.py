@@ -926,8 +926,11 @@ class Openings(unittest.TestCase):
         engine = Engine()
         self.addCleanup(engine.close)
         for moves in ("", "e2e4", "d2d4", "g1f3", "c2c4"):
+            # some moves are rare on purpose, after d2d4 all but two of them come only 7 times in 100
             played = set()
-            for _ in range(60):
+            for _ in range(500):
+                if len(played) >= 3:
+                    break
                 engine.send("position startpos" + (" moves " + moves if moves else ""))
                 output = engine.ask("go wtime 60000 btime 60000", "bestmove")
                 self.assertIn("info string book move", output, moves)
