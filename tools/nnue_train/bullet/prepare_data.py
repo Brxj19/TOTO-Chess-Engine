@@ -2,7 +2,8 @@
 """Mix several .binpack files, from the disk or the web, into parts that the trainer reads.
 
 A .binpack file is a row of blocks of about 1 MB. Each output block comes from a random source,
-the larger a source the more often, so that every part holds positions of all sources.
+the larger a source the more often, so that every part holds positions of all sources. Each source
+is read at several places at once, because its start can hold other positions than its end.
 Nothing is stored twice: the sources are read while the parts are written.
 """
 
@@ -27,10 +28,10 @@ DONE = "done.txt"
 class Source:
     """Reads a file or an address from start to end. A lost connection goes on where it stopped."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, position: int = 0) -> None:
         self.name = name
         self.is_web = name.startswith(("https://", "http://"))
-        self.position = 0
+        self.position = position
         self.stream = None
         self.size = 0
         self.open()
@@ -39,6 +40,7 @@ class Source:
         if not self.is_web:
             self.stream = open(self.name, "rb")
             self.size = Path(self.name).stat().st_size
+            self.stream.seek(self.position)
             return
         request = urllib.request.Request(self.name, headers={"Range": f"bytes={self.position}-"})
         self.stream = urllib.request.urlopen(request, timeout=60)
@@ -69,8 +71,13 @@ class Source:
                 time.sleep(2 ** tries)
         return bytes(data)
 
-    def blocks(self, share: float):
-        while self.position < self.size * share:
+    def close(self) -> None:
+        if self.stream:
+            self.stream.close()
+
+    def blocks(self, end: float):
+        """Blocks that begin before the byte end."""
+        while self.position < end:
             head = self.read(8)
             if len(head) < 8 or head[:4] != MAGIC:
                 raise RuntimeError(f"{self.name}: no block at byte {self.position - len(head)}")
@@ -83,19 +90,54 @@ class Source:
             yield head + data
 
 
-class Reader(threading.Thread):
-    """Reads the blocks of one source ahead of time."""
+def is_block_start(name: str, position: int, size: int) -> bool:
+    if position == size:
+        return True
+    source = Source(name, position)
+    try:
+        return source.read(4) == MAGIC
+    finally:
+        source.close()
 
-    def __init__(self, source: Source, share: float) -> None:
+
+def next_block_start(name: str, position: int, size: int) -> int:
+    """The first block that begins at this byte or later, or the end of the file."""
+    if position == 0:
+        return 0
+    source = Source(name, position)
+    window = b""
+    try:
+        while len(window) < 2 * MAX_BLOCK:
+            piece = source.read(1 << 20)
+            window += piece
+            found = window.find(MAGIC)
+            while 0 <= found <= len(window) - 8:
+                length = struct.unpack("<I", window[found + 4:found + 8])[0]
+                following = position + found + 8 + length
+                # the four letters can also be a part of the positions, then no block follows
+                if length <= MAX_BLOCK and following <= size and is_block_start(name, following, size):
+                    return position + found
+                found = window.find(MAGIC, found + 1)
+            if not piece:
+                return size
+    finally:
+        source.close()
+    raise RuntimeError(f"{name}: no block after byte {position}")
+
+
+class Reader(threading.Thread):
+    """Reads the blocks of one piece of a source ahead of time."""
+
+    def __init__(self, source: Source, end: float) -> None:
         super().__init__(daemon=True)
-        self.source, self.share = source, share
-        self.left = source.size * share
-        self.queue: queue.Queue = queue.Queue(maxsize=32)
+        self.source, self.end = source, end
+        self.left = max(0, end - source.position)
+        self.queue: queue.Queue = queue.Queue(maxsize=6)
         self.start()
 
     def run(self) -> None:
         try:
-            for block in self.source.blocks(self.share):
+            for block in self.source.blocks(self.end):
                 self.queue.put(block)
             self.queue.put(None)
         except Exception as error:
@@ -109,10 +151,24 @@ class Reader(threading.Thread):
         return block
 
 
-def mix(sources: list[str], folder: Path, share: float, part_size: int, seed: int) -> int:
+def readers_of(name: str, pieces: int, share: float) -> list[Reader]:
+    """Cuts a source into pieces, and reads the first share of each."""
+    first = Source(name)
+    size = first.size
+    first.close()
+    limits = [size * number // pieces for number in range(pieces + 1)]
+    readers = []
+    for start, end in zip(limits, limits[1:]):
+        start = next_block_start(name, start, size)
+        if start < end:
+            readers.append(Reader(Source(name, start), start + (end - start) * share))
+    return readers
+
+
+def mix(sources: list[str], folder: Path, pieces: int, share: float, part_size: int, seed: int) -> int:
     """Returns the number of parts."""
     rng = random.Random(seed)
-    readers = [Reader(Source(name), share) for name in sources]
+    readers = [reader for name in sources for reader in readers_of(name, pieces, share)]
     total = sum(reader.left for reader in readers)
     print(f"{total / 1e9:.1f} GB from {len(sources)} files", flush=True)
 
@@ -142,19 +198,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Mix .binpack files into parts for the trainer.")
     parser.add_argument("sources", nargs="+", help="Files or web addresses.")
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--share", type=float, default=1.0, help="How much of each file, from its start (0 to 1).")
+    parser.add_argument("--share", type=float, default=1.0, help="How much of each file (0 to 1).")
+    parser.add_argument("--pieces", type=int, default=8, help="Places in each file that are read at once.")
     parser.add_argument("--part-mb", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
-    if not 0 < args.share <= 1 or args.part_mb < 1:
-        parser.error("--share must be above 0 and at most 1, --part-mb at least 1")
+    if not 0 < args.share <= 1 or args.part_mb < 1 or args.pieces < 1:
+        parser.error("--share must be above 0 and at most 1, --part-mb and --pieces at least 1")
     return args
 
 
 def main() -> None:
     args = parse_args()
     done = args.output_dir / DONE
-    key = f"{args.share} {args.part_mb} {args.seed} {' '.join(args.sources)}\n"
+    key = f"{args.pieces} {args.share} {args.part_mb} {args.seed} {' '.join(args.sources)}\n"
     if done.exists() and done.read_text() == key:
         print("The data is there already")
         return
@@ -162,7 +219,7 @@ def main() -> None:
     done.unlink(missing_ok=True)
     for old in args.output_dir.glob("part-*.binpack"):
         old.unlink()
-    parts = mix(args.sources, args.output_dir, args.share, args.part_mb * 1_000_000, args.seed)
+    parts = mix(args.sources, args.output_dir, args.pieces, args.share, args.part_mb * 1_000_000, args.seed)
     done.write_text(key)
     print(f"Done: {parts} parts in {args.output_dir}")
 

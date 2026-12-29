@@ -264,12 +264,14 @@ class OwnNetworkTraining(unittest.TestCase):
         self.assertGreater(len(list(output.glob("part-*.binpack"))), 1)
 
         blocks = self.read_blocks(output)
-        self.assertEqual([block for block in blocks if block.startswith(b"large")], large_blocks)
-        self.assertEqual([block for block in blocks if block.startswith(b"small")], small_blocks)
+        self.assertEqual(sorted(blocks), sorted(large_blocks + small_blocks))
         # each quarter has its share of the small file
         for start in range(0, 1200, 300):
             count = sum(block.startswith(b"small") for block in blocks[start:start + 300])
             self.assertTrue(40 < count < 115, count)
+        # and blocks from the start and the end of the large one
+        numbers = [int(block.split()[1]) for block in blocks[:300] if block.startswith(b"large")]
+        self.assertTrue(min(numbers) < 100 and max(numbers) > 800)
 
         again = self.run_tool("prepare_data.py", large, small, "--output-dir", output, "--part-mb", 1)
         self.assertIn("there already", again.stdout)
@@ -278,6 +280,16 @@ class OwnNetworkTraining(unittest.TestCase):
         result = self.run_tool("prepare_data.py", large, small, "--output-dir", output, "--share", 0.5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(560 < len(self.read_blocks(output)) < 640)
+
+    def test_letters_of_a_block_start_inside_a_block(self):
+        fake = b"BINP" + struct.pack("<I", 20)
+        blocks = [f"{number} ".encode() + fake * 100 for number in range(50)]
+        path = self.folder / "tricky"
+        path.write_bytes(b"".join(b"BINP" + struct.pack("<I", len(block)) + block for block in blocks))
+        output = self.folder / "mixed"
+        result = self.run_tool("prepare_data.py", path, "--output-dir", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.read_blocks(output)), sorted(blocks))
 
     def test_broken_data_is_refused(self):
         path, _ = self.write_blocks("whole", 20)
@@ -304,7 +316,7 @@ class OwnNetworkTraining(unittest.TestCase):
                 self.send_header("Content-Length", str(len(data) - start))
                 self.end_headers()
                 # the first answer stops in the middle of a block
-                self.wfile.write(data[start:150_001] if len(starts) == 1 else data[start:])
+                self.wfile.write(data[start:150_001] if len(starts) == 2 else data[start:])
 
             def log_message(self, *_):
                 pass
@@ -316,11 +328,11 @@ class OwnNetworkTraining(unittest.TestCase):
 
         output = self.folder / "mixed"
         environment = {**os.environ, "no_proxy": "127.0.0.1"}
-        result = subprocess.run([sys.executable, str(self.BULLET / "prepare_data.py"), "--output-dir", str(output),
+        result = subprocess.run([sys.executable, str(self.BULLET / "prepare_data.py"), "--output-dir", str(output), "--pieces", "1",
                                  f"http://127.0.0.1:{server.server_port}/web.binpack"],
                                 capture_output=True, text=True, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(starts, [0, 150_001])
+        self.assertEqual(starts, [0, 0, 150_001])
         self.assertEqual(self.read_blocks(output), blocks)
 
     def write_checkpoint(self):
