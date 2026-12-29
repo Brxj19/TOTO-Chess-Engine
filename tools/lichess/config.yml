@@ -42,7 +42,7 @@ engine:
     offer_draw_pieces: 10
 
   uci_options:
-    Threads: 3                     # processor cores TOTO may use, leave at least one for yourself
+    Threads: {THREADS}             # processor cores TOTO may use, from "start --threads" (3 without it)
     Hash: 128                      # megabytes, shared by all threads
     OwnBook: false
 

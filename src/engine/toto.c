@@ -28,6 +28,7 @@
     # include <sys/time.h>
     # include <sys/select.h>
     # include <time.h>
+    # include <fcntl.h>
     # include <signal.h>
     # include <sys/mman.h>
     # include <sys/wait.h>
@@ -4414,6 +4415,10 @@ static void start_helpers(int depth)
         if (process == 0)
         {
             helper_number = helper;
+            
+            // a message of a helper could land in the middle of a line of the main process
+            int nowhere = open("/dev/null", O_WRONLY);
+            if (nowhere < 0 || dup2(nowhere, fileno(stdout)) < 0) _exit(1);
             
             // other programs on the computer go first
             if (nice(5) < 0) errno = 0;

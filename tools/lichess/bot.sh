@@ -22,6 +22,9 @@ Usage: tools/lichess/bot.sh COMMAND
   upgrade                  turn the account into a bot account. This can't be undone!
   start                    go online and wait for challenges (Ctrl+C stops)
   start --find-opponents   the same, and challenge other bots when there is no game
+  start --threads 2        let TOTO think on 2 processor cores (3 without this flag)
+
+The two flags of "start" can be used together.
 TEXT
 }
 
@@ -44,7 +47,7 @@ write_config() {
     # "|" and "&" have a meaning in sed
     local folder
     folder="$(printf '%s' "$TOTO" | sed 's/[&|\\]/\\&/g')"
-    sed -e "s|{TOTO}|$folder|g" -e "s|{FIND_OPPONENTS}|$1|g" "$HERE/config.yml" > "$CONFIG"
+    sed -e "s|{TOTO}|$folder|g" -e "s|{FIND_OPPONENTS}|$1|g" -e "s|{THREADS}|${2:-3}|g" "$HERE/config.yml" > "$CONFIG"
 }
 
 setup() {
@@ -102,11 +105,25 @@ case "${1:-}" in
     token) save_token ;;
     upgrade) upgrade ;;
     start)
-        case "${2:-}" in
-            "") write_config false ;;
-            --find-opponents) write_config true ;;
-            *) usage; exit 1 ;;
-        esac
+        shift
+        find_opponents=false
+        threads=3
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --find-opponents) find_opponents=true ;;
+                --threads)
+                    [ $# -gt 1 ] || fail "--threads needs a number, for example: --threads 2"
+                    threads="$2"
+                    shift
+                    ;;
+                --threads=*) threads="${1#*=}" ;;
+                *) usage; exit 1 ;;
+            esac
+            shift
+        done
+        # TOTO itself never uses more than the computer has
+        [[ "$threads" =~ ^[1-9][0-9]?$ ]] && [ "$threads" -le 64 ] || fail "The number of threads has to be from 1 to 64, not \"$threads\"."
+        write_config "$find_opponents" "$threads"
         run
         ;;
     *) usage; [ "${1:-help}" = "help" ] || exit 1 ;;

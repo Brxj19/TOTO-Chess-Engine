@@ -36,6 +36,7 @@ for the evaluation. Code: github.com/Brxj19/TOTO-Chess-Engine".
 ```
 tools/lichess/bot.sh start                    # wait for challenges
 tools/lichess/bot.sh start --find-opponents   # and challenge other bots after 5 minutes without a game
+tools/lichess/bot.sh start --threads 2        # think on 2 processor cores instead of 3
 ```
 
 `Ctrl+C` stops it. TOTO finishes its game first.
@@ -47,7 +48,7 @@ To play against TOTO, open its page on Lichess with your own account and choose 
 
 `tools/lichess/config.yml` has them, with a comment for each. Restart the bot after a change. Now TOTO plays
 
-- one game at a time, on three processor cores (`Threads`);
+- one game at a time, on three processor cores (or as many as `--threads` says);
 - standard chess, rated or casual, from 1 to 30 minutes for each player. Bullet against bots needs an increment;
 - the first moves from `books/toto-book.bin`;
 - endings with 7 pieces or fewer from [Lichess's endgame tables](https://lichess.org/blog/W3WeMyQAACQAdfAL/7-piece-syzygy-tablebases-are-complete).
