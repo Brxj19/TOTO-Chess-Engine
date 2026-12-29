@@ -12,6 +12,13 @@ The bot keeps its Lichess games in a folder for each version, for example `data/
 "Elo" is the gain over the version before in a match of the two, with the range that is 95% likely. The matches were
 very fast (0.1 seconds a move, or 4 to 8 seconds a game), so gains at longer times can differ.
 
+## 1.1.0 (2026-12-29)
+
+Elo: +230 (190 to 276), 200 games at 4 seconds and 0.04 a move: 126 wins, 64 draws, 10 losses.
+
+- Judges positions with the network of Stockfish 15.1 (December 2022) instead of one from 2020. `EvalFile` takes only
+  networks of that type now.
+
 ## 1.0.0 (2026-12-29)
 
 The first version with a number. It plays the same moves as 0.9.0.

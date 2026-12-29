@@ -3,7 +3,7 @@
 
 /* The version of TOTO, the only place where it is written. CHANGELOG.md says what each one brought.
    first number: a big step, second: TOTO plays differently, third: it plays the same */
-#define TOTO_VERSION "1.0.0"
+#define TOTO_VERSION "1.1.0"
 
 /* make writes the commit of the build into build/commit.h */
 #if defined(__has_include)
