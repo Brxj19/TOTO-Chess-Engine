@@ -3198,6 +3198,9 @@ static inline void write_hash_entry(int score, int best_move, int depth, int has
     if (score < -mate_score) score -= ply;
     if (score > mate_score) score += ply;
 
+    // when no move was good enough, the best one of an earlier search is still a good first try
+    if (!best_move && hash_entry->hash_key == hash_key) best_move = hash_entry->best_move;
+
     // write hash entry data 
     hash_entry->hash_key = hash_key;
     hash_entry->score = score;
@@ -3640,6 +3643,15 @@ static inline int is_hopeless_quiet_move(int move, int depth, int moves_searched
     return moves_searched >= 3 + depth * depth || static_eval + 100 + 90 * depth <= alpha;
 }
 
+// how many plies less to search after passing: more in deep searches and in good positions
+static inline int get_null_move_reduction(int depth, int static_eval, int beta)
+{
+    int extra = (static_eval - beta) / 300;
+    int reduction = 3 + depth / 4 + ((extra > 2) ? 2 : extra);
+    
+    return (reduction > depth - 1) ? depth - 1 : reduction;
+}
+
 // first legal move of the side to move (0 on checkmate or stalemate)
 static int first_legal_move()
 {
@@ -3760,7 +3772,7 @@ static inline int negamax(int alpha, int beta, int depth)
     int legal_moves = 0;
     
     // get static evaluation score, where the pruning below looks at it
-	int static_eval = (depth <= quiet_pruning_limit && !pv_node && !in_check) ? evaluate() : 0;
+	int static_eval = (!pv_node && !in_check) ? evaluate() : 0;
     
     // evaluation pruning / static null move pruning
 	if (depth < 3 && !pv_node && !in_check && abs(beta) < mate_score)
@@ -3774,8 +3786,9 @@ static inline int negamax(int alpha, int beta, int depth)
 			return static_eval - eval_margin;
 	}
     
-    // null move pruning (in pawn endgames passing is often better than any move)
-    if (depth >= 3 && in_check == 0 && ply && has_non_pawn_material())
+    // null move pruning (in pawn endgames passing is often better than any move),
+    // passing can only be good enough if the position is already
+    if (depth >= 3 && !pv_node && !in_check && ply && static_eval >= beta && has_non_pawn_material())
     {
         // preserve board state
         copy_board();
@@ -3799,9 +3812,8 @@ static inline int negamax(int alpha, int beta, int depth)
         // hash the side
         hash_key ^= side_key;
                 
-        /* search moves with reduced depth to find beta cutoffs
-           depth - 1 - R where R is a reduction limit */
-        score = -negamax(-beta, -beta + 1, depth - 1 - 2);
+        // search moves with reduced depth to find beta cutoffs
+        score = -negamax(-beta, -beta + 1, depth - 1 - get_null_move_reduction(depth, static_eval, beta));
 
         // decrement ply
         ply--;
@@ -3859,6 +3871,9 @@ static inline int negamax(int alpha, int beta, int depth)
             }
         }
 	}
+    
+    // without a move to try first the search is slow, a shallower one finds such a move for the next time
+    if (depth >= 4 && ply && !in_check && !best_move) depth--;
     
     // create move list instance
     moves move_list[1];
