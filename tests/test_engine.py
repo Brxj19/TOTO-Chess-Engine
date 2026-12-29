@@ -470,6 +470,20 @@ class Threads(EngineTestCase):
                     self.position(fen)
                     self.assertIn(score, self.engine.go("depth 6")[1][-1])
 
+    def test_helpers_print_nothing(self):
+        # the first evaluation says which network is used, a helper once wrote that into another line
+        line = re.compile(r"info string .*|info score (cp|mate) -?\d+ depth \d+ nodes \d+ time \d+ pv( \w+)* |bestmove \w+")
+        for _ in range(40):
+            engine = Engine()
+            try:
+                engine.send("setoption name OwnBook value false", "setoption name Threads value 3", "position startpos")
+                output = engine.ask("go depth 6", "bestmove")
+            finally:
+                engine.close()
+            for text in output:
+                self.assertTrue(line.fullmatch(text), text)
+                self.assertNotIn("info string", text[1:])
+
     def test_back_to_one_thread(self):
         self.engine.go("depth 8")
         self.engine.send("setoption name Threads value 1", "setoption name Hash value 64", "ucinewgame")
