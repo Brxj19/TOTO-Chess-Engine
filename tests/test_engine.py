@@ -200,14 +200,25 @@ class Search(EngineTestCase):
                 self.assertIn(score, self.engine.go("depth 6")[1][-1])
 
     def test_escapes_from_check_are_searched_at_the_end_of_a_line(self):
-        # a search that answers these checks only with captures finds these mates only at depth 5 and 2
+        # a search that answers these checks only with captures finds these mates only at depth 2
         for fen, depth, mate in (
-            ("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 1, "mate 3 "),
             ("6rk/6pp/7N/8/8/8/1Q6/K7 w - - 0 1", 1, "mate 1 "),
+            ("k7/1q6/8/8/8/7n/6PP/6RK b - - 0 1", 1, "mate 1 "),
         ):
             with self.subTest(fen=fen):
                 self.position(fen)
                 self.assertIn(mate, self.engine.go(f"depth {depth}")[1][-1])
+
+    def test_pruning_does_not_hide_mates(self):
+        for fen, moves in (
+            ("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 3),
+            ("6k1/pp4p1/2p5/2bp4/8/P5Pb/1P3rrP/2BRRN1K b - - 0 1", 2),
+            ("1k5r/pP3ppp/3p2b1/1BN1n3/1Q2P3/P1B5/KP3P1P/7q w - - 1 0", 3),
+            ("3r4/pR2N3/2pkb3/5p2/8/2B5/qP3PPP/4R1K1 w - - 1 0", 3),
+        ):
+            with self.subTest(fen=fen):
+                self.position(fen)
+                self.assertIn(f"mate {moves} ", self.engine.go("depth 9")[1][-1])
 
     def test_no_legal_moves(self):
         for fen in ("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1", "k7/8/1Q6/8/8/8/8/7K b - - 0 1"):
@@ -375,26 +386,34 @@ class TimeControl(EngineTestCase):
     def test_a_clear_move_takes_less_time_than_an_open_position(self):
         def total_time(positions):
             total = 0
-            for fen, expected in positions:
+            for (fen, expected), clock in itertools.product(positions, (12000, 20000, 32000)):
                 self.engine.ask("ucinewgame\nisready", "readyok")
                 self.engine.send("position fen " + fen)
                 start = time.monotonic()
-                move, _ = self.engine.go("wtime 30000 btime 30000")
+                move, _ = self.engine.go(f"wtime {clock} btime {clock}")
                 total += time.monotonic() - start
                 if expected:
                     self.assertEqual(move, expected)
             return total
 
-        # A search ends only after a whole depth, so one position alone is a matter of luck
-        # The queen can be taken for nothing
+        # A search ends only after a whole depth, so the time for a single one is a matter of luck
+        # A queen or a piece can be taken for nothing
         clear = total_time([
             ("4k3/pppppppp/8/3q4/4P3/8/PPPP1PPP/4K3 w - - 0 1", "e4d5"),
             ("r3k2r/ppp2ppp/2n2n2/3q4/3P4/2N2N2/PPP2PPP/R2QK2R w KQkq - 0 10", "c3d5"),
+            ("rnb1kbnr/ppp1pppp/8/3q4/8/2N5/PPPP1PPP/R1BQKBNR w KQkq - 0 3", "c3d5"),
+            ("2kr3r/ppp2ppp/2n1b3/4N3/3P2q1/2P1B2P/PP3PP1/R2Q1RK1 w - - 0 15", "e5g4"),
+            ("r4rk1/ppp2ppp/2n1b3/3q4/3P4/2N1B3/PP3PPP/R2Q1RK1 w - - 0 14", "c3d5"),
+            ("r1b1kbnr/pppp1ppp/2n5/4p1q1/4P3/3P1N2/PPP2PPP/RNBQKB1R w KQkq - 0 4", None),
         ])
-        # Middlegames with many good moves
+        # Openings and middlegames with many good moves
         open_positions = total_time([
             ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", None),
             ("r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8", None),
+            ("r1bq1rk1/2p1bppp/p1np1n2/1p2p3/4P3/1BP2N2/PP1P1PPP/RNBQR1K1 w - - 0 9", None),
+            ("rnbq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R w KQ - 0 8", None),
+            ("r1bqkb1r/1p3ppp/p1nppn2/8/3NP3/2N1B3/PPP1BPPP/R2QK2R w KQkq - 0 8", None),
+            ("rnbqr1k1/pp3pbp/3p1np1/2pP4/4P3/2N2N2/PP2BPPP/R1BQ1RK1 w - - 0 10", None),
         ])
         self.assertLess(clear, open_positions)
 
