@@ -200,10 +200,10 @@ class Search(EngineTestCase):
                 self.assertIn(score, self.engine.go("depth 6")[1][-1])
 
     def test_escapes_from_check_are_searched_at_the_end_of_a_line(self):
-        # a search that answers these checks only with captures finds these mates only at depth 5 and 4
+        # a search that answers these checks only with captures finds these mates only at depth 5 and 2
         for fen, depth, mate in (
             ("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 1, "mate 3 "),
-            ("r1bq2r1/b4pk1/p1pp1p2/1p2pP2/1P2P1PB/3P4/1PPQ2P1/R3K2R w KQ - 0 1", 2, "mate 2 "),
+            ("6rk/6pp/7N/8/8/8/1Q6/K7 w - - 0 1", 1, "mate 1 "),
         ):
             with self.subTest(fen=fen):
                 self.position(fen)
@@ -675,7 +675,25 @@ class Networks(EngineTestCase):
         self.engine.send("setoption name EvalBackend value stockfish")
         for fen, score in STOCKFISH_SCORES:
             with self.subTest(fen=fen):
-                self.assertEqual(self.static_eval(fen), score)
+                self.assertEqual(self.static_eval(fen), int(score * 9 / 10))
+
+    def test_scores_do_not_depend_on_the_way_to_the_position(self):
+        # the search updates the sums of the network move by move, a new engine adds them up once
+        self.engine.send("setoption name EvalBackend value stockfish", "setoption name OwnBook value false")
+        for start in (KIWIPETE, "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", "4k3/P6p/8/8/8/8/p6P/4K3 w - - 0 1"):
+            for moves in ("", "e2e3", "a7a8q", "e1g1", "e1c1 e8g8", "e2a6 b4c3"):
+                self.position(start, moves)
+                self.engine.go("depth 7")
+                # another key, so that the score isn't taken from the table
+                self.engine.send("setoption name EvalBackend value stockfish")
+                score = int(self.engine.ask("eval", "info string eval")[-1].split()[-1])
+                fresh = Engine()
+                try:
+                    fresh.send("setoption name EvalBackend value stockfish",
+                               f"position fen {start}" + (f" moves {moves}" if moves else ""))
+                    self.assertEqual(int(fresh.ask("eval", "info string eval")[-1].split()[-1]), score, (start, moves))
+                finally:
+                    fresh.close()
 
     def test_own_network_matches_reference(self):
         # the padding shifts the alignment of the tensors
@@ -753,22 +771,23 @@ class Networks(EngineTestCase):
         self.assertEqual(self.static_eval(KIWIPETE), expected)
 
 
-# Scores of the generic (not SIMD) evaluation with nn-eba324f53044.nnue.
+# What Stockfish 15.1 itself says with nn-ad9b42354671.nnue ("eval", NNUE evaluation), in its units
+# for the side to move: 361 are a pawn. The search counts 9 for 10 of them.
 STOCKFISH_SCORES = [
-    (STARTPOS, 45),
-    (KIWIPETE, -247),
-    ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", -51),
-    ("r3k2r/pp1n1pp1/1qp1p3/3pP2p/3P2b1/1PP1nN2/P2NBPPP/R2Q1RK1 w kq - 0 11", -127),
-    ("8/3r1k2/R7/pP1P4/P2R1P2/3KP2r/8/8 w - - 0 65", 2835),
-    ("8/5pk1/6p1/3p4/3P1P2/6P1/5K2/8 b - - 0 42", -64),
-    ("4k3/8/8/3K4/8/8/3Q4/8 w - - 0 1", 1878),
+    (STARTPOS, 69),
+    (KIWIPETE, -422),
+    ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", -52),
+    ("r3k2r/pp1n1pp1/1qp1p3/3pP2p/3P2b1/1PP1nN2/P2NBPPP/R2Q1RK1 w kq - 0 11", -191),
+    ("8/3r1k2/R7/pP1P4/P2R1P2/3KP2r/8/8 w - - 0 65", 2025),
+    ("8/5pk1/6p1/3p4/3P1P2/6P1/5K2/8 b - - 0 42", 155),
+    ("4k3/8/8/3K4/8/8/3Q4/8 w - - 0 1", 2376),
 ]
 
 
 class DataFiles(unittest.TestCase):
     """The network and the opening book are found in their folders and next to the engine."""
 
-    NETWORK, BOOK = "nn-eba324f53044.nnue", "toto-book.bin"
+    NETWORK, BOOK = "nn-ad9b42354671.nnue", "toto-book.bin"
 
     def check(self, networks, books):
         folder = tempfile.TemporaryDirectory()

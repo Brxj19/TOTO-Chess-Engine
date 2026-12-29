@@ -35,7 +35,7 @@
 #endif
 
 // include NNUE wrapper header
-#include "nnue_eval.h"
+#include "sf_nnue/sf_nnue.h"
 #include "tce_nnue/tce_nnue.h"
 #include "book/book.h"
 #include "version.h"
@@ -264,7 +264,7 @@ int fifty;
 char engine_folder[4096] = "";
 #define file_path_size 8192
 
-#define default_eval_file "nn-eba324f53044.nnue"
+#define default_eval_file "nn-ad9b42354671.nnue"
 
 // opening book, and how much worse a move may be to be played for a change (in search units, 0 is off)
 #define default_book_file "toto-book.bin"
@@ -2802,21 +2802,6 @@ void perft_test(int depth)
  ==================================
 \**********************************/
 
-// convert TCE piece code to Stockfish piece codes
-int nnue_pieces[12] = { 6, 5, 4, 3, 2, 1, 12, 11, 10, 9, 8, 7 };
-
-// convert TCE square indices to Stockfish indices
-int nnue_squares[64] = {
-    a1, b1, c1, d1, e1, f1, g1, h1,
-	a2, b2, c2, d2, e2, f2, g2, h2,
-	a3, b3, c3, d3, e3, f3, g3, h3,
-	a4, b4, c4, d4, e4, f4, g4, h4,
-	a5, b5, c5, d5, e5, f5, g5, h5,
-	a6, b6, c6, d6, e6, f6, g6, h6,
-	a7, b7, c7, d7, e7, f7, g7, h7,
-	a8, b8, c8, d8, e8, f8, g8, h8
-};
-
 static int evaluate_tce_nnue_backend(int *score)
 {
     uint64_t pieces[12];
@@ -2846,18 +2831,11 @@ static int evaluate_material()
     return (side == white) ? score : -score;
 }
 
-// Stockfish NNUE evaluation (material if the network is missing)
-static inline int evaluate_stockfish_backend(int *pieces, int *squares)
-{
-    return stockfishNnueLoaded ? evaluate_nnue(side, pieces, squares) : evaluate_material();
-}
-
 // score of the position by the network, for the side to move
 static int network_score()
 {    
     int nnue_score;
     
-    // TOTO's own network needs no list of pieces
     if (evalBackend == eval_backend_tce)
     {
         if (evaluate_tce_nnue_backend(&nnue_score) == 0)
@@ -2871,90 +2849,11 @@ static int network_score()
         }
     }
     
-    // current pieces bitboard copy
-    U64 bitboard;
+    // the units of Stockfish's network are a bit smaller than those of the search
+    if (stockfishNnueLoaded)
+        return sf_nnue_evaluate((const uint64_t *)bitboards, side, ply) * 9 / 10;
     
-    // init piece & square
-    int piece, square;
-    
-    // array of piece codes converted to Stockfish piece codes
-    int pieces[33];
-    
-    // array of square indices converted to Stockfish square indices
-    int squares[33];
-    
-    // pieces and squares current index to write next piece square pair at
-    int index = 2;
-    
-    // loop over piece bitboards
-    for (int bb_piece = P; bb_piece <= k; bb_piece++)
-    {
-        // init piece bitboard copy
-        bitboard = bitboards[bb_piece];
-        
-        // loop over pieces within a bitboard
-        while (bitboard)
-        {
-            // init piece
-            piece = bb_piece;
-            
-            // init square
-            square = get_ls1b_index(bitboard);
-            
-            /*
-                Code to initialize pieces and squares arrays
-                to serve the purpose of direct probing of NNUE
-            */
-            
-            // case white king
-            if (piece == K)
-            {
-                /* convert white king piece code to stockfish piece code and
-                   store it at the first index of pieces array
-                */ 
-                pieces[0] = nnue_pieces[piece];
-                
-                /* convert white king square index to stockfish square index and
-                   store it at the first index of pieces array
-                */
-                squares[0] = nnue_squares[square];
-            }
-            
-            // case black king
-            else if (piece == k)
-            {
-                /* convert black king piece code to stockfish piece code and
-                   store it at the second index of pieces array
-                */
-                pieces[1] = nnue_pieces[piece];
-                
-                /* convert black king square index to stockfish square index and
-                   store it at the second index of pieces array
-                */
-                squares[1] = nnue_squares[square];
-            }
-            
-            // all the rest pieces
-            else
-            {
-                /*  convert all the rest of piece code with corresponding square codes
-                    to stockfish piece codes and square indices respectively
-                */
-                pieces[index] = nnue_pieces[piece];
-                squares[index] = nnue_squares[square];
-                index++;    
-            }
-
-            // pop ls1b
-            pop_bit(bitboard, square);
-        }
-    }
-    
-    // set zero terminating characters at the end of pieces & squares arrays
-    pieces[index] = 0;
-    squares[index] = 0;
-    
-    return evaluate_stockfish_backend(pieces, squares);
+    return evaluate_material();
 }
 
 /*
@@ -5138,7 +5037,7 @@ static int has_default_eval_file_loaded()
 
 static int load_stockfish_eval_file(const char *path)
 {
-    if (init_nnue(path) == 0)
+    if (sf_nnue_load(path) == 0)
     {
         // scores of the previous network are useless now
         clear_hash_table();
@@ -5334,7 +5233,7 @@ void uci_loop()
             printf("option name Hash type spin default 64 min 4 max %d\n", max_hash);
             printf("option name Threads type spin default 1 min 1 max %d\n", max_threads);
             printf("option name EvalBackend type combo default tce var stockfish var tce\n");
-            printf("option name EvalFile type string default nn-eba324f53044.nnue\n");
+            printf("option name EvalFile type string default %s\n", default_eval_file);
             printf("option name Depth type spin default 64 min 1 max 64\n");
             printf("option name OwnBook type check default true\n");
             printf("option name BookFile type string default %s\n", default_book_file);
@@ -5465,7 +5364,7 @@ void init_all(const char *engine_path)
     
     // init NNUE weights
     const char *network = find_file(path, "networks", default_eval_file);
-    if (init_nnue(network) == 0)
+    if (sf_nnue_load(network) == 0)
     {
         stockfishNnueLoaded = 1;
         snprintf(stockfishEvalFile, sizeof(stockfishEvalFile), "%s", network);
