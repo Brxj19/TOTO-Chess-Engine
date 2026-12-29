@@ -23,10 +23,21 @@ engine:
     selection: "weighted_random"
     max_depth: 20
 
+  # With 7 pieces or fewer, Lichess's endgame tables know the result and the best move. TOTO plays that move and
+  # offers or accepts a draw when the position is drawn. Without an answer TOTO thinks by itself.
+  online_moves:
+    online_egtb:
+      enabled: true
+      source: "lichess"
+      max_pieces: 7
+      min_time: 10                 # seconds that must be left, a slow answer can take a few
+      move_quality: "best"         # "suggest" needs "go searchmoves", which TOTO doesn't have
+
   draw_or_resign:
     resign_enabled: false
     offer_draw_enabled: true
-    offer_draw_score: 0
+    offer_draw_score: 0            # hundredths of a pawn
+    offer_draw_for_egtb_zero: true
     offer_draw_moves: 10
     offer_draw_pieces: 10
 
