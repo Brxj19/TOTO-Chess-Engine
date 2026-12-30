@@ -12,6 +12,12 @@ The bot keeps its Lichess games in a folder for each version, for example `data/
 "Elo" is the gain over the version before in a match of the two, with the range that is 95% likely. The matches were
 very fast (0.05 to 0.1 seconds a move, or 3 to 8 seconds a game), so gains at longer times can differ.
 
+## 1.2.1 (2026-12-29)
+
+Plays the same. Can load networks of TOTO's own new design with `EvalFile`, and has the tools and the notebook to train
+one (`tools/nnue_train/bullet`). The first one, trained with 24 billion positions, is weaker than Stockfish 15.1's:
+23 wins, 103 draws, 74 losses at 3 seconds and 0.03 a move. So Stockfish's stays the default.
+
 ## 1.2.0 (2026-12-29)
 
 Elo: +51 (28 to 73), 400 games at 3 seconds and 0.03 a move: 117 wins, 224 draws, 59 losses.
