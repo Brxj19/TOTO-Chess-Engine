@@ -13,12 +13,12 @@
 //     TOTO_SAVE_EVERY      superbatches between two checkpoints (10)
 //     TOTO_THREADS         processor threads that read the data (all)
 //     TOTO_BUFFER_MB       memory for shuffling positions from .binpack files (1024)
-//     TOTO_START_FROM      checkpoint whose weights a new training starts with
+//     TOTO_START_FROM      checkpoint whose weights a new training starts with, also one without the later layers
 
 use bullet::{
     game::{inputs::ChessBucketsMirrored, outputs::MaterialCount},
     nn::{
-        InitSettings, Shape,
+        Affine, InitSettings, Shape,
         optimiser::{AdamW, AdamWOptimiser, AdamWParams},
     },
     trainer::{
@@ -38,6 +38,8 @@ use std::{env, fs, str::FromStr};
 
 const SUMS: usize = 1024;
 const OUTPUTS: usize = 8;
+const HIDDEN_1: usize = 15;
+const HIDDEN_2: usize = 32;
 const KING_AREAS: usize = 16;
 
 // a score of 400 is a win chance of 73%
@@ -83,6 +85,12 @@ fn build_trainer() -> Trainer {
                 .quantise::<i16>(255),
             SavedFormat::id("layerw").transpose().round().quantise::<i8>(64),
             SavedFormat::id("layerb"),
+            SavedFormat::id("deep1w").transpose().round().quantise::<i8>(64),
+            SavedFormat::id("deep1b"),
+            SavedFormat::id("deep2w").transpose(),
+            SavedFormat::id("deep2b"),
+            SavedFormat::id("deep3w").transpose(),
+            SavedFormat::id("deep3b"),
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, own, their, output| {
@@ -93,13 +101,26 @@ fn build_trainer() -> Trainer {
             sums.weights = sums.weights + shared.repeat(KING_AREAS);
 
             let layer = builder.new_affine("layer", SUMS, OUTPUTS);
+            let deep_1 = builder.new_affine("deep1", SUMS, OUTPUTS * HIDDEN_1);
+            let deep_2 = builder.new_affine("deep2", 2 * HIDDEN_1, OUTPUTS * HIDDEN_2);
+            // zeros, so that a training that starts with a network without these layers keeps its judgement
+            let deep_3 = Affine {
+                weights: builder.new_weights("deep3w", Shape::new(OUTPUTS, HIDDEN_2), InitSettings::Zeroed),
+                bias: builder.new_weights("deep3b", Shape::new(OUTPUTS, 1), InitSettings::Zeroed),
+            };
 
             // the first half of the sums times the second half
             let half = |input, start, end| sums.slice(start, end).forward(input).crelu();
             let own = half(own, 0, SUMS / 2) * half(own, SUMS / 2, SUMS);
             let their = half(their, 0, SUMS / 2) * half(their, SUMS / 2, SUMS);
 
-            layer.forward(own.concat(their)).select(output)
+            let input = own.concat(their);
+            let hidden_1 = deep_1.forward(input).select(output);
+            let hidden_1 = (hidden_1 * hidden_1).crelu().concat(hidden_1.crelu());
+            let hidden_2 = deep_2.forward(hidden_1).select(output).screlu();
+
+            // the single layer finds the simple things, the others what depends on several at once
+            (layer.forward(input) + deep_3.forward(hidden_2)).select(output)
         });
 
     // the two add up, and the sum of 32 pieces has to fit into 16 bits

@@ -13,7 +13,8 @@
     inputs    12288 for each side: 16 areas of the own king (mirrored to the files a to d),
               12 kinds of pieces and 64 squares
     sums      1024 numbers for each side
-    layer     1024 -> 1, eight of them, chosen by the number of pieces
+    layers    1024 -> 1, and beside it 1024 -> 15 -> 32 -> 1; eight sets of them, chosen by the
+              number of pieces. Networks of the first version have only the 1024 -> 1.
 
     Only the sums are expensive. A move changes two to four inputs, so they are updated from a
     similar position instead of being added up again.
@@ -59,7 +60,8 @@
 
 /* TOTO's own networks */
 #define OWN_MAGIC "TOTONET"
-#define OWN_VERSION 1u
+#define OWN_VERSION_SIMPLE 1u
+#define OWN_VERSION_LAYERS 2u
 #define OWN_KING_AREAS 16
 #define OWN_INPUTS_PER_KING 768
 #define OWN_INPUTS (OWN_KING_AREAS * OWN_INPUTS_PER_KING)
@@ -91,6 +93,16 @@ typedef struct {
         float scale;
         uint8_t king_area[32];
     } layer;
+
+    /* the layers beside it. The first is in "stack", because it is calculated like Stockfish's. */
+    int layers;                 /* 1 if there are any */
+    struct {
+        float bias_1[HIDDEN_1_USED];
+        float weight_2[2 * HIDDEN_1_USED][HIDDEN_2] ALIGNED;
+        float bias_2[HIDDEN_2] ALIGNED;
+        float weight_3[HIDDEN_2] ALIGNED;
+        float bias_3;
+    } deep[STACKS];
 
     int16_t bias[SUMS] ALIGNED;
     int16_t weight[INPUTS][SUMS] ALIGNED;
@@ -166,12 +178,58 @@ static uint32_t add_to_checksum(uint32_t checksum, const void *data, size_t size
     return ~checksum;
 }
 
+static int read_with_checksum(FILE *file, void *data, size_t size, uint32_t *checksum)
+{
+    if (!read_bytes(file, data, size))
+        return 0;
+    *checksum = add_to_checksum(*checksum, data, size);
+    return 1;
+}
+
+/* the layers beside the single one, in the order the training program writes them */
+static int read_own_layers(FILE *file, network_t *net, uint32_t *checksum)
+{
+    static int8_t weights_1[STACKS][HIDDEN_1_USED][SUMS];
+    static struct {
+        float bias_1[STACKS][HIDDEN_1_USED];
+        float weight_2[STACKS][HIDDEN_2][2 * HIDDEN_1_USED];
+        float bias_2[STACKS][HIDDEN_2];
+        float weight_3[STACKS][HIDDEN_2];
+        float bias_3[STACKS];
+    } rest;
+
+    if (!read_with_checksum(file, weights_1, sizeof(weights_1), checksum) ||
+        !read_with_checksum(file, &rest, sizeof(rest), checksum))
+        return 0;
+
+    for (int stack = 0; stack < STACKS; stack++)
+    {
+        /* output 16 is the single layer, so that both are calculated together */
+        for (int output = 0; output < HIDDEN_1; output++)
+            for (int input = 0; input < SUMS; input++)
+                net->stack[stack].weight_1[input / 4][output][input % 4] =
+                    output < HIDDEN_1_USED ? weights_1[stack][output][input] : net->layer.weight[stack][input];
+
+        for (int output = 0; output < HIDDEN_2; output++)
+            for (int input = 0; input < 2 * HIDDEN_1_USED; input++)
+                net->deep[stack].weight_2[input][output] = rest.weight_2[stack][output][input];
+
+        memcpy(net->deep[stack].bias_1, rest.bias_1[stack], sizeof(rest.bias_1[stack]));
+        memcpy(net->deep[stack].bias_2, rest.bias_2[stack], sizeof(rest.bias_2[stack]));
+        memcpy(net->deep[stack].weight_3, rest.weight_3[stack], sizeof(rest.weight_3[stack]));
+        net->deep[stack].bias_3 = rest.bias_3[stack];
+    }
+
+    return 1;
+}
+
 static int read_own_network(FILE *file, network_t *net)
 {
     own_header_t header;
 
     if (!read_bytes(file, &header, sizeof(header)) || memcmp(header.magic, OWN_MAGIC, sizeof(header.magic)) != 0 ||
-        header.version != OWN_VERSION || header.sums != SUMS || header.king_areas != OWN_KING_AREAS ||
+        (header.version != OWN_VERSION_SIMPLE && header.version != OWN_VERSION_LAYERS) ||
+        header.sums != SUMS || header.king_areas != OWN_KING_AREAS ||
         header.outputs != STACKS || !(header.scale > 0 && header.scale < 100000))
         return 0;
 
@@ -179,20 +237,15 @@ static int read_own_network(FILE *file, network_t *net)
         if (header.king_area[place] >= OWN_KING_AREAS)
             return 0;
 
-    const size_t weights = OWN_INPUTS * sizeof(net->weight[0]);
+    uint32_t checksum = 0;
+    net->layers = header.version == OWN_VERSION_LAYERS;
 
-    if (!read_bytes(file, net->bias, sizeof(net->bias)) ||
-        !read_bytes(file, net->weight, weights) ||
-        !read_bytes(file, net->layer.weight, sizeof(net->layer.weight)) ||
-        !read_bytes(file, net->layer.bias, sizeof(net->layer.bias)) ||
-        fgetc(file) != EOF)
-        return 0;
-
-    uint32_t checksum = add_to_checksum(0, net->bias, sizeof(net->bias));
-    checksum = add_to_checksum(checksum, net->weight, weights);
-    checksum = add_to_checksum(checksum, net->layer.weight, sizeof(net->layer.weight));
-    checksum = add_to_checksum(checksum, net->layer.bias, sizeof(net->layer.bias));
-    if (checksum != header.checksum)
+    if (!read_with_checksum(file, net->bias, sizeof(net->bias), &checksum) ||
+        !read_with_checksum(file, net->weight, OWN_INPUTS * sizeof(net->weight[0]), &checksum) ||
+        !read_with_checksum(file, net->layer.weight, sizeof(net->layer.weight), &checksum) ||
+        !read_with_checksum(file, net->layer.bias, sizeof(net->layer.bias), &checksum) ||
+        (net->layers && !read_own_layers(file, net, &checksum)) ||
+        fgetc(file) != EOF || checksum != header.checksum)
         return 0;
 
     net->layer.scale = header.scale;
@@ -653,7 +706,7 @@ static inline int clamp_to_input(int64_t value)
     return value < 0 ? 0 : value > 127 ? 127 : (int)value;
 }
 
-/* sum of inputs * weights for the single layer of TOTO's network */
+/* sum of inputs * weights for a network of TOTO with a single layer */
 static inline int32_t multiply_layer(const uint8_t *input, const int8_t *weight)
 {
 #if defined(USE_AVX2)
@@ -692,6 +745,41 @@ static inline int32_t multiply_layer(const uint8_t *input, const int8_t *weight)
 #endif
 }
 
+static inline float cut_to_one(float value)
+{
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+/* all layers of TOTO's network, "one" is the size of 1.0 in the first */
+static float evaluate_own_layers(const uint8_t *input, int stack, float one)
+{
+    int32_t sums[HIDDEN_1] ALIGNED = { 0 };
+    float hidden[HIDDEN_2] ALIGNED;
+
+    add_products(input, GROUPS, &network->stack[stack].weight_1[0][0][0], HIDDEN_1, sums);
+    memcpy(hidden, network->deep[stack].bias_2, sizeof(hidden));
+
+    for (int i = 0; i < HIDDEN_1_USED; i++)
+    {
+        /* its square and itself */
+        const float value = sums[i] / one + network->deep[stack].bias_1[i];
+        const float square = cut_to_one(value * value), plain = cut_to_one(value);
+        const float *weights = network->deep[stack].weight_2[i];
+        const float *weights_plain = network->deep[stack].weight_2[HIDDEN_1_USED + i];
+
+        for (int j = 0; j < HIDDEN_2; j++)
+            hidden[j] += square * weights[j] + plain * weights_plain[j];
+    }
+
+    float output = network->deep[stack].bias_3 + sums[HIDDEN_1_USED] / one + network->layer.bias[stack];
+    for (int j = 0; j < HIDDEN_2; j++)
+    {
+        const float value = cut_to_one(hidden[j]);
+        output += value * value * network->deep[stack].weight_3[j];
+    }
+    return output;
+}
+
 static int evaluate_own_network(const uint64_t bitboards[PIECES], int side, int ply, int pieces)
 {
     uint8_t input[SUMS] ALIGNED;
@@ -704,7 +792,8 @@ static int evaluate_own_network(const uint64_t bitboards[PIECES], int side, int 
     multiply_halves(get_sums(bitboards, side ^ 1, ply)->sum, input + SUMS / 2, OWN_ONE, OWN_SHIFT);
 
     const float one = (float)OWN_ONE * OWN_ONE / (1 << OWN_SHIFT) * OWN_WEIGHT_ONE;
-    float output = multiply_layer(input, network->layer.weight[stack]) / one + network->layer.bias[stack];
+    float output = network->layers ? evaluate_own_layers(input, stack, one)
+                                   : multiply_layer(input, network->layer.weight[stack]) / one + network->layer.bias[stack];
 
     /* the search uses much less than this, and a bad file must not overflow */
     float score = output * network->layer.scale;

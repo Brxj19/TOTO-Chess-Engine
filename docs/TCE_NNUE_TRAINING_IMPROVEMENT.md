@@ -283,3 +283,13 @@ The script uses `data/openings/tce_openings_50.epd`, sequential opening order, a
 These networks learned from too few positions. The next design is larger and is trained with bullet on billions of
 positions from the Stockfish project: see [`tools/nnue_train/bullet`](../tools/nnue_train/bullet/README.md) and
 `notebooks/train_own_network.ipynb`.
+
+Matches against the network of Stockfish 15.1, with the same search and 3 seconds + 0.03 a move:
+
+| Network | Training | Result |
+| --- | --- | --- |
+| Trial, one layer | 2 billion positions, 38 minutes on a T4 | +2 =29 -69 |
+| `toto-3`, one layer | 24 billion positions, 8 hours on a T4 | +23 =103 -74 |
+
+The training error rose a little in the last quarter of the second run, but its end beat its save from step 170 of 240
+by +200 =107 -93. The next network, `toto-4`, starts from `toto-3` and gets three small layers beside the single one.

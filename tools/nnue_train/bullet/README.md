@@ -35,7 +35,11 @@ Without `--features cuda` the program builds on any computer, but then it can on
 - **Inputs:** 12 kinds of pieces on 64 squares, for each of 16 areas of the own king. The board is mirrored so that
   the own king stands on the files a to d.
 - **Sums:** 1024 numbers for each side. The first 512 are multiplied by the other 512.
-- **Output:** one of 8, chosen by the number of pieces.
+- **Layers:** one that goes straight from the products to the score, and beside it three small ones (15 numbers, 32
+  numbers, score) for what depends on several things at once. There are 8 sets, chosen by the number of pieces.
+
+`TOTO_START_FROM` starts with the weights of another save. One without the three small layers works too: they begin
+with no effect, so the network first judges as before.
 
 `src/nnue/nnue.c` describes the file and calculates the scores.
 

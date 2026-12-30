@@ -24,18 +24,28 @@ KING_AREA = [
     14, 14, 15, 15,
 ]
 
+HIDDEN_1 = 15
+HIDDEN_2 = 32
+
 # 16 bits for the sums, 8 bits for the weights of the layer, floats for its biases
-DATA_BYTES = 2 * SUMS + 2 * SUMS * KING_AREAS * 768 + SUMS * OUTPUTS + 4 * OUTPUTS
+SIMPLE_BYTES = 2 * SUMS + 2 * SUMS * KING_AREAS * 768 + SUMS * OUTPUTS + 4 * OUTPUTS
+# the layers beside it: 8 bits for the weights of the first, floats for the rest
+LAYER_BYTES = OUTPUTS * (SUMS * HIDDEN_1 + 4 * (HIDDEN_1 + (2 * HIDDEN_1 + 1) * HIDDEN_2 + HIDDEN_2 + 1))
+
+# version of the file for each size
+VERSIONS = {SIMPLE_BYTES: 1, SIMPLE_BYTES + LAYER_BYTES: 2}
 
 
 def network_file(quantised: bytes, scale: float) -> bytes:
     # the trainer fills its file up to a multiple of 64 bytes
-    if len(quantised) != (DATA_BYTES + 63) // 64 * 64:
+    size = next((size for size in VERSIONS if len(quantised) == (size + 63) // 64 * 64), None)
+    if size is None:
         raise ValueError(f"the checkpoint has {len(quantised)} bytes, it is of another design")
-    data = quantised[:DATA_BYTES]
+    data = quantised[:size]
     if not any(data):
         raise ValueError("the checkpoint holds only zeros")
-    head = struct.pack("<8s4If32BI", b"TOTONET", 1, SUMS, KING_AREAS, OUTPUTS, scale, *KING_AREA, zlib.crc32(data))
+    head = struct.pack("<8s4If32BI", b"TOTONET", VERSIONS[size], SUMS, KING_AREAS, OUTPUTS, scale,
+                       *KING_AREA, zlib.crc32(data))
     return head + data
 
 

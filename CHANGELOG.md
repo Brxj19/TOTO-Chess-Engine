@@ -15,7 +15,8 @@ very fast (0.05 to 0.1 seconds a move, or 3 to 8 seconds a game), so gains at lo
 ## 1.2.1 (2026-12-29)
 
 Plays the same. Can load networks of TOTO's own new design with `EvalFile`, and has the tools and the notebook to train
-one (`tools/nnue_train/bullet`). There is no trained one yet.
+one (`tools/nnue_train/bullet`). The first one, trained with 24 billion positions, is weaker than Stockfish 15.1's:
+23 wins, 103 draws, 74 losses at 3 seconds and 0.03 a move. So Stockfish's stays the default.
 
 ## 1.2.0 (2026-12-29)
 

@@ -328,21 +328,22 @@ class OwnNetworkTraining(unittest.TestCase):
 
         output = self.folder / "mixed"
         environment = {**os.environ, "no_proxy": "127.0.0.1"}
-        result = subprocess.run([sys.executable, str(self.BULLET / "prepare_data.py"), "--output-dir", str(output), "--pieces", "1",
+        result = subprocess.run([sys.executable, str(self.BULLET / "prepare_data.py"), "--output-dir", str(output),
+                                 "--pieces", "1",
                                  f"http://127.0.0.1:{server.server_port}/web.binpack"],
                                 capture_output=True, text=True, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(starts, [0, 0, 150_001])
         self.assertEqual(self.read_blocks(output), blocks)
 
-    def write_checkpoint(self):
+    def write_checkpoint(self, layers):
         """A network with random numbers as the trainer saves it"""
-        network = load(TOOLS.parents[1] / "tests" / "test_engine.py").OwnNetwork()
+        network = load(TOOLS.parents[1] / "tests" / "test_engine.py").OwnNetwork(layers=layers)
         network.king_area = load(self.BULLET / "export_network.py").KING_AREA
         whole = self.folder / "whole.nnue"
         network.write(whole)
         checkpoint = self.folder / "toto-1"
-        checkpoint.mkdir()
+        checkpoint.mkdir(exist_ok=True)
         data = whole.read_bytes()[64:]
         # the trainer fills the file up to a multiple of 64 bytes
         (checkpoint / "quantised.bin").write_bytes(data + (b"bullet" * 11)[:-len(data) % 64])
@@ -356,7 +357,12 @@ class OwnNetworkTraining(unittest.TestCase):
 
     @unittest.skipUnless(ENGINE.exists(), "needs the engine")
     def test_export_and_comparison(self):
-        network, whole, checkpoint = self.write_checkpoint()
+        for layers in (False, True):
+            with self.subTest(layers=layers):
+                self.check_export_and_comparison(layers)
+
+    def check_export_and_comparison(self, layers):
+        network, whole, checkpoint = self.write_checkpoint(layers)
         exported = self.folder / "exported.nnue"
         result = self.run_tool("export_network.py", checkpoint, exported)
         self.assertEqual(result.returncode, 0, result.stderr)

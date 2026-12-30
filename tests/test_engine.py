@@ -681,7 +681,7 @@ class OwnNetwork:
 
     SUMS, AREAS, OUTPUTS, SCALE = 1024, 16, 8, 400.0
 
-    def __init__(self, seed=1):
+    def __init__(self, seed=1, layers=False):
         rng = random.Random(seed)
         self.king_area = [rng.randrange(self.AREAS) for _ in range(32)]
         self.bias = [rng.randint(-50, 200) for _ in range(self.SUMS)]
@@ -689,6 +689,17 @@ class OwnNetwork:
         self.rows = [[rng.randint(-80, 80) for _ in range(self.SUMS)] for _ in range(251)]
         self.layer = [[rng.randint(-127, 127) for _ in range(self.SUMS)] for _ in range(self.OUTPUTS)]
         self.layer_bias = [rng.uniform(-0.5, 0.5) for _ in range(self.OUTPUTS)]
+        self.deep = []
+        if layers:
+            def table(outputs, inputs, size):
+                return [[[struct.unpack("<f", struct.pack("<f", rng.uniform(-size, size)))[0] for _ in range(inputs)]
+                         for _ in range(outputs)] for _ in range(self.OUTPUTS)]
+
+            weights = [[[rng.randint(-60, 60) for _ in range(self.SUMS)] for _ in range(15)]
+                       for _ in range(self.OUTPUTS)]
+            # in the order of the file; biases are tables with one column
+            self.deep = [weights, table(15, 1, 0.5), table(32, 30, 0.6), table(32, 1, 0.3),
+                         table(1, 32, 1.5), table(1, 1, 0.5)]
 
     @staticmethod
     def row(number):
@@ -700,7 +711,10 @@ class OwnNetwork:
                 + b"".join(rows[self.row(i)] for i in range(self.AREAS * 768))
                 + b"".join(struct.pack(f"<{self.SUMS}b", *row) for row in self.layer)
                 + struct.pack(f"<{self.OUTPUTS}f", *self.layer_bias))
-        head = {"version": 1, "sums": self.SUMS, "areas": self.AREAS, "outputs": self.OUTPUTS,
+        for number, part in enumerate(self.deep):
+            values = [value for table in part for row in table for value in row]
+            data += struct.pack(f"<{len(values)}{'f' if number else 'b'}", *values)
+        head = {"version": 2 if self.deep else 1, "sums": self.SUMS, "areas": self.AREAS, "outputs": self.OUTPUTS,
                 "scale": self.SCALE, "checksum": zlib.crc32(data), **header}
         path.write_bytes(struct.pack("<8s4If32BI", b"TOTONET", head["version"], head["sums"], head["areas"],
                                      head["outputs"], head["scale"], *self.king_area, head["checksum"]) + data)
@@ -733,8 +747,25 @@ class OwnNetwork:
             return [a * b >> 9 for a, b in zip(sums[:512], sums[512:])]
 
         output = (len(pieces) - 2) // 4
-        total = sum(a * b for a, b in zip(inputs(side == "w") + inputs(side != "w"), self.layer[output]))
-        return (total / (255 * 255 / 512 * 64) + self.layer_bias[output]) * self.SCALE
+        values = inputs(side == "w") + inputs(side != "w")
+
+        def forward(vector, weights, bias, one=1.0):
+            return [sum(a * b for a, b in zip(vector, row)) / one + add for row, add in zip(weights, bias)]
+
+        one = 255 * 255 / 512 * 64
+        score = forward(values, [self.layer[output]], [self.layer_bias[output]], one)[0]
+        if self.deep:
+            def cut(value):
+                return min(1.0, max(0.0, value))
+
+            weights_1, bias_1, weights_2, bias_2, weights_3, bias_3 = (
+                part[output] if number % 2 == 0 else [row[0] for row in part[output]]
+                for number, part in enumerate(self.deep))
+            hidden = forward(values, weights_1, bias_1, one)
+            hidden = [cut(value * value) for value in hidden] + [cut(value) for value in hidden]
+            hidden = [cut(value) ** 2 for value in forward(hidden, weights_2, bias_2)]
+            score += forward(hidden, weights_3, bias_3)[0]
+        return score * self.SCALE
 
 
 class Networks(EngineTestCase):
@@ -780,8 +811,8 @@ class Networks(EngineTestCase):
     def test_new_own_network(self):
         self.engine.send("setoption name OwnBook value false")
         path = self.folder / "toto.nnue"
-        for seed in (1, 2):
-            network = OwnNetwork(seed)
+        for seed, layers in ((1, False), (2, True), (3, True)):
+            network = OwnNetwork(seed, layers)
             network.write(path)
             self.assertIn("loaded network", self.load(path))
             scores = set()
@@ -800,7 +831,7 @@ class Networks(EngineTestCase):
     def test_broken_new_own_networks_are_refused(self):
         network, path = OwnNetwork(), self.folder / "broken.nnue"
         before = self.static_eval(KIWIPETE)
-        for header in ({"version": 2}, {"sums": 512}, {"areas": 8}, {"outputs": 1}, {"scale": 0.0}, {"checksum": 1}):
+        for header in ({"version": 3}, {"version": 2}, {"sums": 512}, {"areas": 8}, {"outputs": 1}, {"scale": 0.0}, {"checksum": 1}):
             with self.subTest(header=header):
                 network.write(path, **header)
                 self.assertIn("failed to load network", self.load(path))
@@ -809,6 +840,8 @@ class Networks(EngineTestCase):
         for content in (data[:100], data[:-1], data + b"x"):
             path.write_bytes(content)
             self.assertIn("failed to load network", self.load(path))
+        OwnNetwork(layers=True).write(path, version=1)
+        self.assertIn("failed to load network", self.load(path))
         self.assertEqual(self.static_eval(KIWIPETE), before)
 
     def test_own_network_matches_reference(self):
